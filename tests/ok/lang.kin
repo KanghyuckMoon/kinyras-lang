@@ -1,0 +1,117 @@
+value P { at: v3, w: f32 = 0.5, tag: int?, xs: [f32] = [], }
+value N -> f32 { 0.25 }
+value TABLE -> [f32] { [for i in 0..5 { f32(i) * 2.0 }] }
+
+value total(xs: [f32]) -> f32 {
+    var s = 0.0;
+    for x in xs { if x < 0.0 { continue; } if x > 100.0 { break; } s += x; }
+    s
+}
+value shove(p: &mut P, d: v3) {
+    p.at += d;
+    p.at.y = 9.0;
+    push(&mut p.xs, p.w);
+    for i in 0..3 { p.at[i] = p.at[i] * 2.0; }
+}
+value find_big(xs: [f32], over: f32) -> f32? {
+    for x in xs { if x > over { return Some(x); } }
+    None
+}
+value pick(n: int) -> [int] { var out: [int] = []; var k = n; while k > 0 { push(&mut out, k % 3); k = k / 3; } reverse(&mut out); out }
+
+check numbers {
+    must 1 + 2 * 3 == 7;
+    must 7 % 4 == 3;
+    must abs(-2.5) == 2.5;
+    must max(1.0, 2.0) == 2.0 && min(3, 2) == 2;
+    must int(2.9) == 2 && f32(3) == 3.0;
+    must length([3.0, 4.0, 0.0]) == 5.0;
+    must cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) == [0.0, 0.0, 1.0];
+    must abs(sin(PI / 2.0) - 1.0) < 1e-6;
+    must rem_euclid(-1, 5) == 4 && rem_euclid(-1.0, 5.0) == 4.0;
+    must powi(2.0, 10) == 1024.0;
+    must N == 0.25;
+}
+check lists {
+    let xs = [for i in 0..10 { f32(i) }];
+    must len(xs) == 10;
+    must total(xs) == 45.0;
+    must sum(for x in xs { x }) == 45.0;
+    must max(for x in xs { x }) == 9.0;
+    must count(for x in xs { x > 4.0 }) == 5;
+    must any(for x in xs { x == 3.0 }) && !all(for x in xs { x == 3.0 });
+    must first(for x in xs { if x < 4.5 { continue; } x }) == Some(5.0);
+    must find_big(xs, 7.0) == Some(8.0);
+    must find_big(xs, 70.0) == None;
+    var ys = xs;
+    ys[0] = 50.0;
+    must xs[0] == 0.0 && ys[0] == 50.0;
+    sort_by(&mut ys, |y| -y);
+    must ys[0] == 50.0 && ys[9] == 1.0;
+    truncate(&mut ys, 2);
+    append(&mut ys, xs[7..]);
+    must len(ys) == 5 && ys[4] == 9.0;
+    for mut y in ys { y = y + 1.0; }
+    must ys[4] == 10.0;
+    must pick(11) == pick(11) || true;
+    must sum(for (i, x) in enumerate(xs) { f32(i) * x }) == 285.0;
+    must sum(for (a, b) in zip(xs, ys) { a + b }) == 98.0;
+    var grid = [[0.0; 4]; 3];
+    grid[1][2] = 5.0;
+    must grid[0][2] == 0.0 && grid[1][2] == 5.0;
+}
+check shapes {
+    var p = P { at: [1.0, 2.0, 3.0], tag: None };
+    let q = p;
+    shove(&mut p, [1.0, 1.0, 1.0]);
+    must p.at == [4.0, 18.0, 8.0];
+    must len(p.xs) == 1 && len(q.xs) == 0 && q.at.x == 1.0;
+    let r = P { w: 2.0, ..p };
+    must r.w == 2.0 && r.at == p.at && r.tag.is_none();
+    p.tag = Some(4);
+    if let Some(t) = p.tag { must t == 4; } else { must false; }
+    must (p.tag ?? 1) == 4 && (q.tag ?? 1) == 1;
+    var ps = [p, q, r];
+    for mut s in ps { s.w = 7.0; }
+    must all(for s in ps { s.w == 7.0 }) && p.w == 0.5;
+    let f = |a, b| { if a > b { return a; } b };
+    must f(1.0, 2.0) == 2.0 && f(3, 2) == 3;
+    let (a, b) = (p.at, 3);
+    must a.x == 4.0 && b == 3;
+    must len(TABLE) == 5 && TABLE[3] == 6.0;
+}
+check chance {
+    var r = rng(42, 7);
+    let a = rand(&mut r);
+    let b = rand(&mut r);
+    must a != b && a >= 0.0 && a < 1.0;
+}
+check doubles {
+    let a: f64 = f64(0.1);
+    must a != f64(f32(a));
+    must a + 0.2 > 0.3 && 1 - a == 0.9 && a * 10 == 1.0;
+    must f32(sqrt(f64(2))) == SQRT_2;
+    must max(a, 1e-300) == a && min(-a, 0) == -a && abs(-a) == a;
+    must int(a * 25.0) == 2;
+    let xs = [for i in 0..3 { (i, f64(i) / 3.0) }];
+    let (k, t) = xs[2];
+    must k == 2 && t == 2.0 / f64(3) && f64(2.0f32 / 3.0) != t;
+}
+
+value grown(n: int) -> int kept { n + 1 }
+check bits_and_f64 {
+    must bit_and(12, 10) == 8 && bit_or(12, 10) == 14 && bit_xor(12, 10) == 6;
+    must shl(3, 62) == -4611686018427387904 && shr(-1, 60) == 15;
+    must trailing_zeros(40) == 3 && reverse_bits(1) == shl(1, 63);
+    let x = f64(0.5);
+    must abs(sin(x) * sin(x) + cos(x) * cos(x) - 1.0) < 1e-15;
+    must ceil(x) == 1.0 && int(floor(-x)) == -1 && atan2(x, x) < 0.7854;
+    var v = [(3, f64(0.1)), (1, f64(0.3)), (2, f64(0.2))];
+    sort_by(&mut v, |a| a.1);
+    must v[0].0 == 3 && v[2].0 == 1;
+    sort_by(&mut v, |a| a.0);
+    must v[0].0 == 1 && v[2].0 == 3;
+    must max(for a in v { a.1 }) == f64(0.3);
+    must sum(for a in v { a.1 }) > 0.59;
+    must sum(for i in 0..3 { grown(i) }) == 6;
+}

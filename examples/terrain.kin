@@ -1,0 +1,76 @@
+// A small terrain pipeline in stages: heights, erosion, light.
+// Run it twice, change one number, and run it again:
+//     kin check examples/terrain.kin
+// Only the stages whose input or code really changed are computed again.
+
+value SIZE -> int { 256 }
+
+// Smooth random heights, added up over several sizes
+value corner(x: int, y: int, layer: int) -> f32 {
+    var r = rng(x * 73856093 + y * 19349663, layer);
+    rand(&mut r)
+}
+value noise(x: f32, y: f32, layer: int) -> f32 {
+    let (i, j) = (int(floor(x)), int(floor(y)));
+    let u = smoothstep(0.0, 1.0, x - floor(x));
+    let v = smoothstep(0.0, 1.0, y - floor(y));
+    lerp(lerp(corner(i, j, layer), corner(i + 1, j, layer), u), lerp(corner(i, j + 1, layer), corner(i + 1, j + 1, layer), u), v)
+}
+value raw_heights(size: int) -> [f32] {
+    [for k in 0..size * size {
+        let (x, y) = (f32(k % size) / f32(size), f32(k / size) / f32(size));
+        sum(for layer in 0..6 { let s = powi(2.0, layer); noise(x * 4.0 * s, y * 4.0 * s, layer) / s }) * 24.0
+    }]
+}
+
+// Material slides down wherever the slope is steeper than `talus`
+value eroded(heights: [f32], size: int, talus: f32, rounds: int) -> [f32] {
+    var h = heights;
+    for round in 0..rounds {
+        var next = h;
+        for y in 1..size - 1 {
+            for x in 1..size - 1 {
+                let k = y * size + x;
+                for d in [1, -1, size, -size] {
+                    let drop = h[k] - h[k + d];
+                    if drop > talus {
+                        let moved = (drop - talus) * 0.12;
+                        next[k] -= moved;
+                        next[k + d] += moved;
+                    }
+                }
+            }
+        }
+        h = next;
+    }
+    h
+}
+
+// How bright each cell is under the sun
+value light(heights: [f32], size: int, sun: v3) -> [f32] {
+    let to_sun = norm_or(sun, [0.0, 1.0, 0.0]);
+    [for k in 0..size * size {
+        let (x, y) = (clamp(k % size, 1, size - 2), clamp(k / size, 1, size - 2));
+        let c = y * size + x;
+        let n = norm_or([heights[c - 1] - heights[c + 1], 2.0, heights[c - size] - heights[c + size]], [0.0, 1.0, 0.0]);
+        max(dot(n, to_sun), 0.0)
+    }]
+}
+
+value ground -> [f32] { eroded(raw_heights(SIZE), SIZE, 0.35, 400) }
+value steep(h: [f32], size: int, talus: f32) -> int {
+    sum(for k in 0..size * (size - 1) { if k % size == size - 1 { continue; } count(for d in [1, size] { abs(h[k] - h[k + d]) > talus }) })
+}
+value mean(xs: [f32]) -> f32 { sum(for x in xs { x }) / f32(len(xs)) }
+
+check erosion_keeps_the_material {
+    must abs(mean(ground) - mean(raw_heights(SIZE))) < 0.01;
+}
+check erosion_softens_the_slopes {
+    must steep(ground, SIZE, 0.5) * 4 < steep(raw_heights(SIZE), SIZE, 0.5);
+}
+check a_high_sun_is_brighter {
+    let noon = mean(light(ground, SIZE, [0.2, 1.0, 0.1]));
+    let evening = mean(light(ground, SIZE, [1.0, 0.2, 0.1]));
+    must noon > evening + 0.2;
+}

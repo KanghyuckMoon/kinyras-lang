@@ -1,0 +1,43 @@
+// A short tour. Run it with: kin check examples/tour.kin
+
+// A shape: named fields, some with a default.
+value Ball { at: v3, speed: v3 = [0.0, 0.0, 0.0], bounces: int = 0, }
+
+// A value without parameters is computed once.
+value GRAVITY -> v3 { [0.0, -9.8, 0.0] }
+
+// The last expression is the answer. `..ball` copies the other fields.
+value step(ball: Ball, dt: f32) -> Ball {
+    let speed = ball.speed + GRAVITY * dt;
+    let at = ball.at + speed * dt;
+    if at.y >= 0.0 { return Ball { at, speed, ..ball }; }
+    Ball { at: [at.x, -at.y, at.z], speed: [speed.x, -speed.y * 0.8, speed.z], bounces: ball.bounces + 1 }
+}
+
+// `var` can change, `let` cannot. A list is written [Ball].
+value path(start: Ball, dt: f32, steps: int) -> [Ball] {
+    var out = [start];
+    for i in 0..steps { push(&mut out, step(out[i], dt)); }
+    out
+}
+
+// Loops can gather: a list, max, sum, count, any, all, first.
+value highest(balls: [Ball]) -> f32 { max(0.0, max(for b in balls { b.at.y })) }
+
+// `T?` may be missing. `first` stops at the first item that is not skipped.
+value first_bounce(balls: [Ball]) -> int? {
+    first(for (i, b) in enumerate(balls) { if b.bounces == 0 { continue; } i })
+}
+
+check a_dropped_ball_never_gains_height {
+    let balls = path(Ball { at: [0.0, 2.0, 0.0] }, 0.01, 500);
+    must len(balls) == 501;
+    must highest(balls) <= 2.0, "it starts at 2 m";
+    must all(for b in balls { b.at.y >= 0.0 });
+}
+
+check it_lands_when_physics_says {
+    let balls = path(Ball { at: [0.0, 2.0, 0.0] }, 0.001, 1000);
+    let landed = f32(unwrap(first_bounce(balls))) * 0.001;
+    must abs(landed - sqrt(2.0 * 2.0 / 9.8)) < 0.005;
+}

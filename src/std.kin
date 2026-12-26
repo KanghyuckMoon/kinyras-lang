@@ -1,0 +1,31 @@
+// Values that are always available. The order of arithmetic matters: exported Rust must match to the bit.
+value dot(a: v3, b: v3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+value length(a: v3) -> f32 { sqrt(dot(a, a)) }
+value cross(a: v3, b: v3) -> v3 { [a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x] }
+// the direction to use instead when the length is close to 0
+value norm_or(a: v3, other: v3) -> v3 {
+    let l = length(a);
+    if l > 1e-9 && is_finite(l) { a * (1.0 / l) } else { other }
+}
+value clamp(x: any, lo: any, hi: any) -> any { if x < lo { lo } else if x > hi { hi } else { x } }
+value lerp(a: any, b: any, t: f32) -> any { a * (1.0 - t) + b * t }
+value smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+// v without its part along n. The length of n is 1
+value tangent_part(v: v3, n: v3) -> v3 { v - n * dot(v, n) }
+value to_radians(x: f32) -> f32 { x * (PI / 180.0) }
+value to_degrees(x: f32) -> f32 { x * 57.29578 }
+
+// The skipping search tactic: the first k in 0..n where gap(k) drops below 0. gap must not shrink by more than `most` per step.
+// Then there is no answer within the next gap / most steps, so they are skipped. The answer is the same as searching one by one
+value first_below(n: int, most: f32, gap: any) -> int? {
+    var k = 0;
+    while k < n {
+        let g = gap(k);
+        if g < 0.0 { return Some(k); }
+        k += max(int(g / most), 1);
+    }
+    None
+}
