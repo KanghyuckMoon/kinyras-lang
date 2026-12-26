@@ -1,18 +1,17 @@
-//! 종류를 정한 나무를 Rust 글로 되내보낸다. 키니라스를 접더라도 옮긴 부품이 남게 하는 길이다.
+//! Writes the typed tree back out as Rust source, so that a product can use a program without Kinyras.
 //!
-//! 바깥 값은 같은 이름의 함수가 `super::outside`에 있다고 보고 부른다.
+//! An outside value is called as a function of the same name in `super::outside`.
 use crate::check::{Program, each};
 use crate::syntax::Op;
 use crate::tir::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-const HEAD: &str = r#"// 키니라스가 내보낸 글. 고칠 때는 .kin을 고친다.
+const HEAD: &str = r#"// Written by Kinyras. Edit the .kin source, not this file.
 #![allow(unused_mut, unused_variables, unused_parens, unused_braces, unused_labels, unused_imports, unused_assignments, unreachable_code, dead_code, non_snake_case, clippy::all)]
-use super::outside::*;
 use std::sync::OnceLock;
 
-/// serde가 빌린 글자로 보지 않게 이름을 붙인다
+/// Named so that serde does not take it for a borrowed string
 pub type Word = &'static str;
 fn vadd<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] + b[k]) }
 fn vsub<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] - b[k]) }
@@ -56,8 +55,8 @@ fn word(n: &str) -> String {
     if ["type", "move", "box", "ref", "where", "dyn", "use", "mod", "pub", "match", "impl", "trait", "enum", "loop", "static", "const", "crate", "super", "final", "macro", "yield", "try"].contains(&n.as_str()) { format!("{n}_") } else { n }
 }
 
-/// 부를 수 있는 값 모두(`tests`면 시험도)를 한 파일로.
-/// 읽은 글자는 프로그램이 끝날 때까지 남는다: 내보낸 글의 글자는 `&'static str`이다.
+/// Every value that can be called (and the checks, if `tests`) as one file.
+/// Strings that are read stay until the program ends: strings in exported source are `&'static str`.
 const WORDS: &str = r#"
 fn some_word<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'static str>, D::Error> {
     Ok(<Option<String> as serde::Deserialize>::deserialize(d)?.map(|s| &*s.leak()))
@@ -67,7 +66,7 @@ fn word<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error
 }
 "#;
 
-/// `json`: 모양을 serde로 읽고 쓸 수 있게 한다.
+/// `json`: lets serde read and write the shapes.
 pub fn export(p: &Program, tests: bool, json: bool) -> String {
     let mut names = vec![String::new(); p.funcs.len()];
     for (n, k) in &p.index {
@@ -88,7 +87,11 @@ pub fn export(p: &Program, tests: bool, json: bool) -> String {
             }
         }
     }
-    let mut o = Out { p, names, s: HEAD.into(), deep: 0, loops: Vec::new(), count: 0, f: 0 };
+    let mut head = String::from(HEAD);
+    if all.iter().any(|k| p.funcs[*k].body.is_none()) {
+        head = head.replacen("use std::sync", "use super::outside::*;\nuse std::sync", 1);
+    }
+    let mut o = Out { p, names, s: head, deep: 0, loops: Vec::new(), count: 0, f: 0 };
     if json {
         o.s += WORDS;
     }
@@ -109,6 +112,15 @@ pub fn export(p: &Program, tests: bool, json: bool) -> String {
         o.func(k);
     }
     o.s
+}
+
+/// An expression that gives a single name as it is (or copied)
+fn own_name(e: &E) -> Option<Id> {
+    match &e.k {
+        K::Local(i) => Some(*i),
+        K::Copy(a) => own_name(a),
+        _ => None,
+    }
 }
 
 impl Out<'_> {
@@ -177,22 +189,29 @@ impl Out<'_> {
         }
         self.line("}");
     }
-    /// 몸의 줄들과 마지막 값
+    /// The lines of a body and its last value
     fn inside(&mut self, e: &E) {
         match &e.k {
-            K::Block(None, v, last) => {
-                v.iter().for_each(|s| self.stmt(s));
-                if let Some(e) = last {
-                    self.inside(e);
-                }
-            }
+            K::Block(None, v, last) => self.rows(v, last.as_deref()),
             _ => {
                 let v = self.val(e);
                 self.line(&v);
             }
         }
     }
-    /// 줄들을 `{ }` 안에 적은 글
+    /// Lines and a last value. If the last value is a name made here, it is moved out, not copied
+    fn rows(&mut self, v: &[S], last: Option<&E>) {
+        v.iter().for_each(|s| self.stmt(s));
+        let Some(e) = last else { return };
+        match own_name(e) {
+            Some(i) if !self.points(i) && v.iter().any(|s| matches!(s, S::Let(k, _) if *k == i)) => {
+                let n = self.local(i);
+                self.line(&n);
+            }
+            _ => self.inside(e),
+        }
+    }
+    /// The lines written inside `{ }`
     fn body(&mut self, f: impl FnOnce(&mut Self)) -> String {
         let old = std::mem::take(&mut self.s);
         self.deep += 1;
@@ -201,7 +220,7 @@ impl Out<'_> {
         let s = std::mem::replace(&mut self.s, old);
         format!("{{\n{s}{}}}", "    ".repeat(self.deep))
     }
-    /// 이 이름은 가리키는 것이라 `*`로 읽는다
+    /// This name is a reference, so it is read with `*`
     fn points(&self, i: Id) -> bool {
         let f = &self.p.funcs[self.f];
         let l = &f.locals[i];
@@ -243,7 +262,11 @@ impl Out<'_> {
             }
             S::Return(None) => self.line("return;"),
             S::Return(Some(e)) => {
-                let v = self.val(e);
+                // a name that ends with the return is not copied
+                let v = match own_name(e) {
+                    Some(i) if !self.points(i) => self.local(i),
+                    _ => self.val(e),
+                };
                 self.line(&format!("return {v};"));
             }
             S::Leave(l, None) => self.line(&format!("break 'b{l};")),
@@ -279,7 +302,7 @@ impl Out<'_> {
         self.loops.pop();
         self.line(&format!("'w{n}: {head} {b}"));
     }
-    /// 자리로 쓰는 글
+    /// Text used as a place
     fn place(&mut self, e: &E, change: bool) -> String {
         match &e.k {
             K::Local(i) => if self.points(*i) { format!("(*{})", self.local(*i)) } else { self.local(*i) },
@@ -309,7 +332,7 @@ impl Out<'_> {
     fn many(&mut self, v: &[E]) -> String {
         v.iter().map(|e| self.val(e)).collect::<Vec<_>>().join(", ")
     }
-    /// 값으로 쓰는 글
+    /// Text used as a value
     fn val(&mut self, e: &E) -> String {
         if e.place() {
             let p = self.place(e, false);
@@ -349,6 +372,10 @@ impl Out<'_> {
                     Op::And => "&&",
                     Op::Or => "||",
                 };
+                // wraps on overflow: the same as the machine code, and it does not stop in builds that check for overflow
+                if let (Type::Int, Some(n)) = (&a.ty, match op { Op::Add => Some("add"), Op::Sub => Some("sub"), Op::Mul => Some("mul"), _ => None }) {
+                    return format!("({x}).wrapping_{n}({y})");
+                }
                 match (op, vec(&a.ty), vec(&b.ty)) {
                     (Op::Eq | Op::Ne, ..) | (_, false, false) => format!("({x} {sign} {y})"),
                     (Op::Add, ..) => format!("vadd({x}, {y})"),
@@ -362,7 +389,7 @@ impl Out<'_> {
             }
             K::Neg(a) => {
                 let v = self.val(a);
-                if matches!(a.ty, Type::V2 | Type::V3) { format!("vneg({v})") } else { format!("(-{v})") }
+                if a.ty == Type::Int { format!("({v}).wrapping_neg()") } else if matches!(a.ty, Type::V2 | Type::V3) { format!("vneg({v})") } else { format!("(-{v})") }
             }
             K::Not(a) => format!("(!{})", self.val(a)),
             K::Math(m, v) => self.math(*m, v),
@@ -374,7 +401,7 @@ impl Out<'_> {
                 }).collect();
                 format!("{}({})", self.names[*k], a.join(", "))
             }
-            K::Mut(_) => unreachable!("넘기는 자리는 부르는 쪽이 적는다"),
+            K::Mut(_) => unreachable!("the caller writes the place to pass"),
             K::Shape(v, _) => {
                 let Type::Shape(i) = e.ty else { unreachable!() };
                 let f: Vec<String> = v.iter().enumerate().map(|(k, e)| format!("{}: {}", word(&self.p.shapes[i].fields[k].0), self.val(e))).collect();
@@ -397,12 +424,7 @@ impl Out<'_> {
                 format!("(if {c} {a} else {b})")
             }
             K::Block(l, v, last) => {
-                let b = self.body(|o| {
-                    v.iter().for_each(|s| o.stmt(s));
-                    if let Some(e) = last {
-                        o.inside(e);
-                    }
-                });
+                let b = self.body(|o| o.rows(v, last.as_deref()));
                 l.map_or(format!("({b})"), |l| format!("('b{l}: {b})"))
             }
             K::Len(a) => format!("({}.len() as i64)", self.place(a, false)),
@@ -443,7 +465,8 @@ impl Out<'_> {
             Math::Exp => f("exp"),
             Math::Ln => f("ln"),
             Math::Sqrt => f("sqrt"),
-            Math::Abs | Math::IntAbs => f("abs"),
+            Math::Abs => f("abs"),
+            Math::IntAbs => format!("({a}).wrapping_abs()"),
             Math::Floor => f("floor"),
             Math::Ceil => f("ceil"),
             Math::Round => f("round"),
@@ -465,7 +488,7 @@ impl Out<'_> {
             Math::BitAnd => format!("({a} & {b})"),
             Math::BitOr => format!("({a} | {b})"),
             Math::BitXor => format!("({a} ^ {b})"),
-            Math::Shl => format!("{a}.wrapping_shl(({b}) as u32)"),
+            Math::Shl => format!("({a}).wrapping_shl(({b}) as u32)"),
             Math::Shr => format!("((({a}) as u64).wrapping_shr(({b}) as u32) as i64)"),
             Math::TrailingZeros => format!("(({a}).trailing_zeros() as i64)"),
             Math::ReverseBits => format!("({a}).reverse_bits()"),

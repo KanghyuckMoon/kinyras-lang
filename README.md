@@ -98,11 +98,11 @@ Git Bash, with everyday apps open):
 
 | edit | Kinyras, Linux | Rust, Linux | Kinyras, Windows | Rust, Windows |
 |---|---|---|---|---|
-| a limit in a check | 11 ms | 421 ms | 63 ms | 619 ms |
-| the last stage | 14 ms | 442 ms | 70 ms | 703 ms |
-| the slow stage | 669 ms | 430 ms | 657 ms | 612 ms |
+| a limit in a check | 11 ms | 391 ms | 63 ms | 619 ms |
+| the last stage | 13 ms | 379 ms | 70 ms | 703 ms |
+| the slow stage | 655 ms | 392 ms | 657 ms | 612 ms |
 
-These times include starting the program. We have not looked into why the two quick edits take longer on Windows.
+These times include starting the program. The Windows times are from a slightly older version of the Rust export. We have not looked into why the two quick edits take longer on Windows.
 
 The last row is the honest other side: when an edit really changes the expensive part, it has to be computed, and Kinyras
 machine code is slower than optimised Rust.
