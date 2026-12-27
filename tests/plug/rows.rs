@@ -2,8 +2,6 @@
 #![allow(unused_mut, unused_variables, unused_parens, unused_braces, unused_labels, unused_imports, unused_assignments, unreachable_code, dead_code, non_snake_case, clippy::all)]
 use std::sync::OnceLock;
 
-/// Named so that serde does not take it for a borrowed string
-pub type Word = &'static str;
 fn vadd<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] + b[k]) }
 fn vsub<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] - b[k]) }
 fn vmul<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] * b[k]) }
@@ -66,7 +64,7 @@ fn together<T: Send>(from: i64, to: i64, f: impl Fn(i64) -> Vec<T> + Sync) -> Ve
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub at: Vec<[f32; 3]>,
-    pub name: Word,
+    pub name: String,
     pub mark: Option<(i64, bool,)>,
 }
 
@@ -328,7 +326,7 @@ pub mod plug {
         s += &format!("Row {} {} {:?}\n", size_of::<Row>(), align_of::<Row>(), [std::mem::offset_of!(Row, at), std::mem::offset_of!(Row, name), std::mem::offset_of!(Row, mark)] as [usize; 3]);
         s += &format!("Vec<[f32; 3]> {} {} {:?}\n", size_of::<Vec<[f32; 3]>>(), align_of::<Vec<[f32; 3]>>(), [] as [usize; 0]);
         s += &format!("[f32; 3] {} {} {:?}\n", size_of::<[f32; 3]>(), align_of::<[f32; 3]>(), [] as [usize; 0]);
-        s += &format!("Word {} {} {:?}\n", size_of::<Word>(), align_of::<Word>(), [] as [usize; 0]);
+        s += &format!("String {} {} {:?}\n", size_of::<String>(), align_of::<String>(), [] as [usize; 0]);
         s += &format!("Option<(i64, bool,)> {} {} {:?}\n", size_of::<Option<(i64, bool,)>>(), align_of::<Option<(i64, bool,)>>(), [] as [usize; 0]);
         s += &format!("(i64, bool,) {} {} {:?}\n", size_of::<(i64, bool,)>(), align_of::<(i64, bool,)>(), [std::mem::offset_of!((i64, bool,), 0), std::mem::offset_of!((i64, bool,), 1)] as [usize; 2]);
         s += &format!("i64 {} {} {:?}\n", size_of::<i64>(), align_of::<i64>(), [] as [usize; 0]);

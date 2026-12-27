@@ -28,7 +28,7 @@ The order of declarations and the names of files do not matter. All files given 
 ## Types
 
 `int` (64 bits), `u8`, `u16`, `u32`, `i32`, `f32`, `f64`, `bool`, `str`, `v2`, `v3`, `[t]` (a list), `[t; 4]` (an array), `t?` (may be
-missing), `(a, b)` (a tuple), `t!` (may have failed), shapes, and choices.
+missing), `(a, b)` (a tuple), `t!` (may have failed), `map<k, v>`, `set<k>`, shapes, and choices.
 
 Nothing needs `&` for reading, lifetimes, `pub`, `use`, `as` or `mut`. Everything is a value, and passing it copies it. Some habits from
 Rust are understood all the same: `xs: &[f32]`, `let mut x`, `n as f32`, `x.sqrt()` for `sqrt(x)`.
@@ -102,10 +102,73 @@ check colours {
 ## Values that can fail
 
 `T!` holds either an answer, `Ok(x)`, or the reason there is none, `Err(why)` with a `str`. (`Result<T>` is read as the same.)
+`Result<T, E>` has a reason of any type, such as a choice. `()!` is for what gives nothing but may fail: `Ok(())`.
 
-- `e?` gives the answer, or leaves the value with the same `Err(why)`. The value itself must give `T!` (K052).
+- `e?` gives the answer, or leaves the value with the same `Err(why)`. The value itself must give `T!` with the same type of reason (K052).
+  In a value that gives `T?`, `e?` on another `t?` leaves with `None`.
+- `x.ok_or("why")` and `x.ok_or_else(|| ..)` turn a `t?` into `t!`, and `ok(r)` turns `t!` into `t?`.
+  `r.map_err(|e| format!("lamp {i}: {e}"))?` says more, or changes the type of the reason. `is_ok is_err unwrap` work too.
 - `match r { Ok(x) => .., Err(why) => .. }`, `let Ok(x) = r else { .. };`, `if let`, `matches!` and `==` work as with choices.
-- `r ?? other` is for `t?` only. `Ok(..)` and `Err(..)` need a place that says which `T!` is wanted (K032).
+- `r ?? other` is for `t?` only: `ok(r) ?? other` drops the reason. `Ok(..)` and `Err(..)` need a place that says which `T!` is wanted (K032).
+
+## Strings
+
+A `str` is UTF-8 text that is copied like any other value. `"a\n"`, `r"a\n"` and `r#"say "hi""#` are read as in Rust. One character
+is a `str` too, and may be written `'a'`; `b'a'` is its number, for the bytes of a string.
+
+```kin
+value fields(line: str) -> map<str, f32>! {
+    var m: map<str, f32> = map();
+    for part in split(line, ",") {
+        let (k, v) = split_once(part, "=").ok_or(format!("no `=` in {part:?}"))?;
+        let x: f32 = parse(trim(v)).map_err(|e| format!("{}: {e}", trim(k)))?;
+        m[trim(k)] = x;
+    }
+    Ok(m)
+}
+check text_is_read {
+    must fields("a = 1, b = 2.5") == Ok(map([("a", 1.0), ("b", 2.5)]));
+    must fields("a = x") == Err("a: invalid float literal") && fields("a").is_err();
+    must format!("{:>6.2}|{:?}|{:02x}", 3.14159, "a\"b", 10) == "  3.14|\"a\\\"b\"|0a";
+}
+```
+
+- **Made** with `format!`, which knows everything Rust's does (`{x} {0} {:>8} {:08.3} {:w$} {:.1$} {:?} {:#?} {:x} {:e}`). `{:?}` writes any
+  value. Also `a + b`, `s += "x"`, `push(&mut s, "x")`, `to_string(x)`, `join(xs, ", ")`, `repeat(s, n)`, `char(233)`.
+- **Taken apart:** `split split_whitespace lines chars bytes` give lists, `split_once rsplit_once strip_prefix strip_suffix` a `t?`, and
+  `find rfind` the place in bytes. `s[a..b]` counts bytes, and cutting a character in two stops the program. `len(s)` is in bytes.
+  Also `trim trim_start trim_end replace to_lowercase to_uppercase` and the same two with `ascii`, `from_utf8(bytes)`, `code("a")`.
+- **Asked:** `starts_with ends_with contains is_empty`. `is_alphabetic is_numeric is_alphanumeric is_whitespace is_uppercase is_lowercase`,
+  and those with `ascii`, are true when every character is, and false for `""`. `== < >` compare, `match` takes strings.
+- **Read** with `parse(s)`: the type wanted there says what (`int`, `f32`, `u8`, `bool`, ..), and it gives `T!`. The reason is Rust's.
+
+There is no pattern in `split` or `replace` other than a string. `for c in chars(s) { if is_alphabetic(c) { .. } }` does the rest.
+
+## Maps and sets
+
+`map<k, v>` and `set<k>` are **always in the order of their keys**, in a loop, in files and in `{:?}`. The order cannot depend on how
+they were filled. A key is a whole number, `bool`, `str`, or a `t?`, tuple, shape or choice of these (K053). For a decimal number use `bits(x)`.
+
+```kin
+value groups(xs: [int], by: int) -> map<int, [int]> {
+    var m: map<int, [int]> = map();
+    for x in xs { or_insert(&mut m, x % by, []); push(&mut m[x % by], x); }
+    m
+}
+check maps_and_sets {
+    let g = groups([5, 1, 4, 2, 3], 3);
+    must g[2] == [5, 2] && len(g) == 3 && contains(g, 0) && get(g, 7).is_none();
+    must [for (k, v) in g { k * 10 + len(v) }] == [1, 12, 22];
+    must [for x in set([3, 1, 3]) { x }] == [1, 3];
+}
+```
+
+- `map()` and `set()` are empty and need the type once. `map([(k, v), ..])` and `set([a, b])` are made from any list; the last value of a key stays.
+- `m[k]` stops the program when there is no such key. `get(m, k)` gives a `v?`. `m[k] = v` adds or replaces, `m[k] += 1` needs the key.
+- `insert(&mut m, k, v)` gives what was there before (for a set, whether it is new), `remove(&mut m, k)` what was removed.
+  `or_insert(&mut m, k, v)` adds only where there is none. `len is_empty contains clear` too.
+- `for (k, v) in m`, `for k in keys(m)`, `for v in values(m)`. The loop goes over the map as it was before, so the body may change it: `m[k] = ..`.
+- Before a build, a map is a sorted list: finding is fast, but adding many keys in no order to a map of more than about 100 000 is slow. Gather a list and give it to `map(..)`.
 
 ## Reading and writing data
 
@@ -135,12 +198,11 @@ check files {
   the fields of a shape, or all the alternatives of a choice. The styles are those of serde's `rename_all`.
 - `field: type = default omit` leaves the field out while it is at its default. `omit` alone is enough for a `t?`.
 - `tag "kind"` puts the name of the alternative in a field beside its own fields. Without it: `"Wait"`, `{"MoveTo": {"x": 0.5}}`.
-- Numbers, strings, lists, arrays, tuples, `t?` and vectors can be inside. Shapes inside must be `as data` themselves (K051).
+- Numbers, strings, lists, arrays, tuples, `t?`, vectors, sets, and maps whose keys are `str` or whole numbers can be inside. Shapes inside must be `as data` themselves (K051).
 
 Exported Rust derives serde's traits for these shapes, so its crate needs `serde` with `derive`, and `serde_json` (with
 `float_roundtrip`, or the last digit of a number may differ) or `toml` 0.8 if the source reads or writes. Text, answers and error
 messages are the same with and without a build. A Rust host can use the shapes with serde directly.
-Strings are kept until the program ends, also in exported Rust, so let the host read a large file into a shape itself.
 Reading and writing is not possible in a plug or a shader.
 
 ## Loops

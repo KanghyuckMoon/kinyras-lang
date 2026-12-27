@@ -1,0 +1,95 @@
+// maps and sets: always in the order of their keys
+value Hand { Left, Right, Both, }
+value Spot { row: int, side: Hand, name: str, }
+value Shelf { books: map<str, int>, seen: set<int>, by: map<Spot, [f32]>, }
+
+value counted(words: [str]) -> map<str, int> { var m: map<str, int> = map(); for w in words { or_insert(&mut m, w, 0); m[w] += 1; } m }
+value groups(xs: [int], by: int) -> map<int, [int]> { var m: map<int, [int]> = map(); for x in xs { m.or_insert(x % by, []); m[x % by].push(x); } m }
+value turned(m: map<str, int>) -> map<int, set<str>> { var out: map<int, set<str>> = map(); for (k, v) in m { out.or_insert(v, set()); insert(&mut out[v], k); } out }
+value most(m: map<str, int>) -> str { var best = ("", 0); for (k, v) in m { if v > best.1 { best = (k, v); } } best.0 }
+value add(m: &mut map<str, int>, k: str) -> int { m.insert(k, len(m)); m[k] }
+value known(k: str) -> int? kept 8 { get(counted(["a", "b", "a"]), k) }
+value size_of(m: map<int, [int]>) -> int kept 4 { sum(for v in values(m) { len(v) }) }
+
+check counts_and_reads {
+    let m = counted(["b", "a", "c", "a", "b", "a"]);
+    must len(m) == 3 && m["a"] == 3 && m["c"] == 1;
+    must [for (k, v) in m { (k, v) }] == [("a", 3), ("b", 2), ("c", 1)];
+    must [for k in keys(m) { k }] == ["a", "b", "c"] && [for v in values(m) { v }] == [3, 2, 1];
+    must get(m, "b") == Some(2) && m.get("z").is_none() && (get(m, "z") ?? 9) == 9;
+    must contains(m, "a") && !m.contains_key("d");
+    must most(m) == "a" && m == counted(["a", "a", "a", "b", "b", "c"]) && m != counted([]);
+    must known("a") == Some(2) && known("q") == None && known("a") == Some(2);
+    must format!("{m:?}") == "{\"a\": 3, \"b\": 2, \"c\": 1}";
+}
+check changes {
+    var m: map<int, str> = map([(3, "c"), (1, "a"), (3, "d")]);
+    must len(m) == 2 && m[3] == "d";
+    let before = m;
+    must insert(&mut m, 2, "b") == None && insert(&mut m, 1, "z") == Some("a");
+    m[5] = "e"; m[5] += "!";
+    must remove(&mut m, 3) == Some("d") && remove(&mut m, 3).is_none();
+    must [for (k, v) in m { format!("{k}{v}") }] == ["1z", "2b", "5e!"];
+    must before == map([(1, "a"), (3, "d")]);
+    for (k, v) in m { if k < 5 { m.remove(k); } m[k + 10] = v; }
+    must [for k in keys(m) { k }] == [5, 11, 12, 15] && m[15] == "e!";
+    m.clear();
+    must is_empty(m) && !is_empty(before);
+    var n = counted([]);
+    must add(&mut n, "x") == 0 && add(&mut n, "a") == 1 && [for v in values(n) { v }] == [1, 0];
+}
+check nested {
+    let g = groups([5, 1, 4, 2, 3], 3);
+    must g[2] == [5, 2] && g[1] == [1, 4] && g[0] == [3] && size_of(g) == 5;
+    let t = turned(counted(["a", "b", "b", "c"]));
+    must [for (n, s) in t { (n, len(s)) }] == [(1, 2), (2, 1)] && t[1].contains("c");
+    must format!("{t:?}") == "{1: {\"a\", \"c\"}, 2: {\"b\"}}";
+}
+check sets {
+    var s = set([3, 1, 2, 3]);
+    must len(s) == 3 && s.contains(2) && !insert(&mut s, 1) && s.insert(0) && remove(&mut s, 3) && !remove(&mut s, 3);
+    must [for x in s { x }] == [0, 1, 2] && sum(for x in s { x }) == 3;
+    let e: set<str> = set(); must is_empty(e) && set(["b", "a"]) == set(["a", "b", "a"]);
+    must format!("{s:?}") == "{0, 1, 2}";
+}
+check ordered_by_any_key {
+    let spot = |r, side, n| Spot { row: r, side, name: n };
+    var sh = Shelf { books: map(), seen: set(), by: map() };
+    sh.by[spot(1, Hand::Both, "a")] = [1.0];
+    sh.by[spot(1, Hand::Left, "b")] = [2.0];
+    sh.by[spot(0, Hand::Right, "c")] = [3.0];
+    sh.by[spot(1, Hand::Left, "a")] = [4.0];
+    sh.books["x"] = 1; sh.seen.insert(7);
+    must [for v in values(sh.by) { v[0] }] == [3.0, 4.0, 2.0, 1.0] && sh.by[spot(1, Hand::Left, "b")][0] == 2.0;
+    let p = map([((2, "b"), 1), ((2, "a"), 2), ((1, "z"), 3)]);
+    must [for v in values(p) { v }] == [3, 2, 1];
+    let o = set([Some(2), None, Some(-1)]);
+    must [for x in o { x ?? -9 }] == [-9, -1, 2];
+    let u: set<u32> = set([4000000000, 1]); must first(for x in u { x }) == Some(1);
+    let l = set([(1, true), (0, true), (1, false)]); must [for x in l { x.1 }] == [true, false, true];
+    let b = set([true, false]); must first(for x in b { x }) == Some(false);
+}
+check many_keys {
+    var m: map<int, int> = map();
+    for i in 0..2000 { m[i * 7919 % 2003] = i; }
+    must len(m) == 2000 && sum(for v in values(m) { v }) == 1999000;
+    var last = -1;
+    for k in keys(m) { must k > last; last = k; }
+    for i in 0..2000 { if i % 2 == 0 { m.remove(i * 7919 % 2003); } }
+    must len(m) == 1000 && m[7919 % 2003] == 1;
+}
+value Bin { of: [int], name: str, }
+check a_place_found_through_what_changes {
+    var v = [Bin { of: [1], name: "a" }, Bin { of: [], name: "b" }];
+    push(&mut v[len(v) - 1].of, 7);
+    push(&mut v[v[0].of[0]].of, 8);
+    push(&mut v[len(v) - 1].name, "c");
+    v[len(v) - 1].of[len(v[1].of) - 1] += 1;
+    for i in 0..2 { if i == 1 { truncate(&mut v[len(v) - i].of, 1); } }
+    must v[1].of == [7] && v[1].name == "bc";
+}
+value kept_or_not(m: &mut map<str, int>, h: int?) { if let Some(h) = h { insert(&mut m, "a", h) } else { remove(&mut m, "a") } }
+check what_nobody_wants_is_dropped {
+    var m: map<str, int> = map();
+    kept_or_not(&mut m, Some(1)); must m["a"] == 1; kept_or_not(&mut m, None); must is_empty(m);
+}

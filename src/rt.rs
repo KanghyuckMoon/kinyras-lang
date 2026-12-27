@@ -1,9 +1,9 @@
-//! What machine code calls while it runs: memory, reporting failures, outside values, strings.
-use crate::tir::{Shape, Type};
+//! What machine code calls while it runs: memory, reporting failures, outside values, strings, maps.
+use crate::tir::{Keyed, Shape, Type};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 
 /// The head of a list: place, length, capacity.
 #[repr(C, packed(4))]
@@ -19,9 +19,9 @@ pub fn size(t: &Type, shapes: &[Shape]) -> usize {
     match t {
         Type::Unit | Type::Never => 0,
         Type::Bool | Type::F32 | Type::Small(_) => 4,
-        Type::Int | Type::Str | Type::V2 | Type::F64 => 8,
+        Type::Int | Type::V2 | Type::F64 => 8,
         Type::V3 => 12,
-        Type::List(_) => LIST,
+        Type::List(_) | Type::Str | Type::Map(..) => LIST,
         Type::Array(t, n) => n * size(t, shapes),
         Type::Opt(t) => 4 + size(t, shapes),
         Type::Tuple(v) => v.iter().map(|t| size(t, shapes)).sum(),
@@ -161,34 +161,31 @@ pub extern "C" fn reverse(l: *const List, stride: i64) {
         }
     }
 }
-/// The order of two strings
-fn words(a: i64, b: i64) -> std::cmp::Ordering {
-    if a == b {
-        return std::cmp::Ordering::Equal;
-    }
-    let g = WORDS.get_or_init(Mutex::default).lock().unwrap();
-    g.1[a as usize].cmp(&g.1[b as usize])
-}
-/// -1, 0 or 1
-pub extern "C" fn word_order(a: i64, b: i64) -> i64 {
-    words(a, b) as i64
+/// The order of two strings: -1, 0 or 1
+pub extern "C" fn text_order(a: *const u8, b: *const u8) -> i64 {
+    unsafe { text(a).cmp(text(b)) as i64 }
 }
 /// The order of two keys, as exported Rust has it
-unsafe fn order(t: &Type, a: *const u8, b: *const u8) -> std::cmp::Ordering {
+unsafe fn order(t: &Type, w: &World, a: *const u8, b: *const u8) -> std::cmp::Ordering {
     unsafe {
         fn at<T>(p: *const u8) -> T { unsafe { p.cast::<T>().read_unaligned() } }
+        let row = |v: &mut dyn Iterator<Item = &Type>| {
+            let mut o = 0;
+            v.map(|t| { let r = order(t, w, a.add(o), b.add(o)); o += size(t, &w.shapes); r }).find(|r| r.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+        };
         match t {
-            Type::Str => words(at(a), at(b)),
+            Type::Str => text(a).cmp(text(b)),
             Type::Int => at::<i64>(a).cmp(&at(b)),
             Type::Small(crate::tir::Small::I32) => at::<i32>(a).cmp(&at(b)),
             Type::Small(_) => at::<u32>(a).cmp(&at(b)),
             Type::Bool => a.read().cmp(&b.read()),
             Type::F32 => at::<f32>(a).total_cmp(&at(b)),
             Type::F64 => at::<f64>(a).total_cmp(&at(b)),
-            Type::Tuple(v) => {
-                let mut o = 0;
-                v.iter().map(|t| { let r = order(t, a.add(o), b.add(o)); o += size(t, &[]); r }).find(|r| r.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
-            }
+            Type::Opt(t) => a.read().cmp(&b.read()).then_with(|| if a.read() == 0 { std::cmp::Ordering::Equal } else { order(t, w, a.add(4), b.add(4)) }),
+            Type::Tuple(v) => row(&mut v.iter()),
+            Type::Array(t, n) => row(&mut std::iter::repeat_n(&**t, *n)),
+            // the number of the alternative comes first, and the fields of the others hold the same everywhere
+            Type::Shape(i) => row(&mut w.shapes[*i].fields.iter().map(|f| &f.1)),
             _ => unreachable!("the compiler lets no other type be a key"),
         }
     }
@@ -213,9 +210,10 @@ pub extern "C" fn sort_by(l: *const List, keys: *const List, stride: i64, kind: 
             2 => order::<f64>(k, n, f64::total_cmp),
             t => {
                 let t = &*(t as *const Type);
-                let w = size(t, &[]);
+                let w = world();
+                let s = size(t, &w.shapes);
                 let mut ix: Vec<usize> = (0..n).collect();
-                ix.sort_by(|a, b| self::order(t, k.ptr.add(a * w), k.ptr.add(b * w)));
+                ix.sort_by(|a, b| self::order(t, w, k.ptr.add(a * s), k.ptr.add(b * s)));
                 ix
             }
         };
@@ -256,24 +254,34 @@ pub fn world() -> &'static World {
     unsafe { WORLD.load(Ordering::Acquire).as_ref() }.expect("no program is loaded yet")
 }
 
+/// Makes a list as long as another. `copy` fills it
+unsafe fn items(from: *const u8, to: *mut u8, s: usize, copy: impl FnOnce(*const u8, *mut u8, usize)) {
+    unsafe {
+        let x = from.cast::<List>().read_unaligned();
+        let p = if x.len == 0 { std::ptr::null_mut() } else { alloc(x.len * s as i64) };
+        if x.len > 0 {
+            copy(x.ptr, p, x.len as usize);
+        }
+        to.cast::<List>().write_unaligned(List { ptr: p, len: x.len, cap: x.len });
+    }
+}
 /// Copies anew, including the lists inside. `to` may already hold the same bytes.
 pub unsafe fn deep(t: &Type, w: &World, from: *const u8, to: *mut u8) {
     unsafe {
         match t {
+            Type::Str => put_text(text(from), to),
             Type::List(e) => {
-                let x = from.cast::<List>().read_unaligned();
                 let s = size(e, &w.shapes);
-                let p = if x.len == 0 { std::ptr::null_mut() } else { alloc(x.len * s as i64) };
-                if x.len > 0 {
-                    if e.plain(&w.shapes) {
-                        std::ptr::copy_nonoverlapping(x.ptr, p, x.len as usize * s);
-                    } else {
-                        for i in 0..x.len as usize {
-                            deep(e, w, x.ptr.add(i * s), p.add(i * s));
-                        }
+                items(from, to, s, |a, b, n| if e.plain(&w.shapes) { std::ptr::copy_nonoverlapping(a, b, n * s) } else { (0..n).for_each(|i| deep(e, w, a.add(i * s), b.add(i * s))) });
+            }
+            Type::Map(k, v) => {
+                let (ks, s) = (size(k, &w.shapes), size(k, &w.shapes) + size(v, &w.shapes));
+                items(from, to, s, |a, b, n| if k.plain(&w.shapes) && v.plain(&w.shapes) { std::ptr::copy_nonoverlapping(a, b, n * s) } else {
+                    for i in (0..n).map(|i| i * s) {
+                        deep(k, w, a.add(i), b.add(i));
+                        deep(v, w, a.add(i + ks), b.add(i + ks));
                     }
-                }
-                to.cast::<List>().write_unaligned(List { ptr: p, len: x.len, cap: x.len });
+                });
             }
             Type::Opt(e) => {
                 let on = from.read();
@@ -326,7 +334,7 @@ pub unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
         match t {
             Type::Unit | Type::Never => true,
             Type::Bool => a.read() == b.read(),
-            Type::Int | Type::Str => a.cast::<i64>().read_unaligned() == b.cast::<i64>().read_unaligned(),
+            Type::Int => a.cast::<i64>().read_unaligned() == b.cast::<i64>().read_unaligned(),
             Type::Small(_) => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
             Type::F64 => a.cast::<f64>().read_unaligned() == b.cast::<f64>().read_unaligned(),
             Type::F32 | Type::V2 | Type::V3 => floats(t.parts()),
@@ -334,6 +342,12 @@ pub unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
                 let (x, y) = (a.cast::<List>().read_unaligned(), b.cast::<List>().read_unaligned());
                 let s = size(e, &w.shapes);
                 x.len == y.len && (0..x.len as usize).all(|i| equal(e, w, x.ptr.add(i * s), y.ptr.add(i * s)))
+            }
+            Type::Str => text(a) == text(b),
+            Type::Map(k, v) => {
+                let (x, y) = (a.cast::<List>().read_unaligned(), b.cast::<List>().read_unaligned());
+                let (ks, s) = (size(k, &w.shapes), size(k, &w.shapes) + size(v, &w.shapes));
+                x.len == y.len && (0..x.len as usize).map(|i| i * s).all(|i| equal(k, w, x.ptr.add(i), y.ptr.add(i)) && equal(v, w, x.ptr.add(i + ks), y.ptr.add(i + ks)))
             }
             Type::Array(e, n) => row(&mut std::iter::repeat_n(&**e, *n)),
             Type::Opt(e) => a.read() == b.read() && (a.read() == 0 || equal(e, w, a.add(4), b.add(4))),
@@ -465,19 +479,124 @@ pub extern "C" fn made(k: i64) -> *const u8 {
     out
 }
 
-static WORDS: OnceLock<Mutex<(HashMap<String, i64>, Vec<String>)>> = OnceLock::new();
-pub fn word(s: &str) -> i64 {
-    let mut g = WORDS.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(i) = g.0.get(s) {
-        return *i;
+/// The text of the string at this place
+///
+/// # Safety
+/// `p` must point to a live string. The text stays as long as the memory it was made in.
+pub unsafe fn text<'a>(p: *const u8) -> &'a str {
+    unsafe {
+        let x = p.cast::<List>().read_unaligned();
+        if x.len == 0 { "" } else { std::str::from_utf8_unchecked(std::slice::from_raw_parts(x.ptr, x.len as usize)) }
     }
-    let i = g.1.len() as i64;
-    g.0.insert(s.into(), i);
-    g.1.push(s.into());
-    i
 }
-pub fn text(i: i64) -> String {
-    WORDS.get_or_init(Mutex::default).lock().unwrap().1.get(i as usize).cloned().unwrap_or_default()
+/// Makes a string at this place
+///
+/// # Safety
+/// `p` must have room for a string.
+pub unsafe fn put_text(s: &str, p: *mut u8) {
+    unsafe {
+        let q = if s.is_empty() { std::ptr::null_mut() } else { alloc(s.len() as i64) };
+        std::ptr::copy_nonoverlapping(s.as_ptr(), if q.is_null() { std::ptr::NonNull::dangling().as_ptr() } else { q }, s.len());
+        p.cast::<List>().write_unaligned(List { ptr: q, len: s.len() as i64, cap: s.len() as i64 });
+    }
+}
+/// Refers to text that lies elsewhere. Without room of its own, so adding to it copies it first
+///
+/// # Safety
+/// `p` must have room for a string, and the text must stay as long as it.
+pub unsafe fn put_part(s: &str, p: *mut u8) {
+    unsafe { p.cast::<List>().write_unaligned(List { ptr: s.as_ptr().cast_mut(), len: s.len() as i64, cap: 0 }) }
+}
+/// Whether a string can be cut at these two places
+pub extern "C" fn cuts(p: *const u8, i: i64, j: i64) -> i64 {
+    let s = unsafe { text(p) };
+    i64::from(s.is_char_boundary(i as usize) && s.is_char_boundary(j as usize))
+}
+
+/// Where the key is among the items of a map, or where it would be
+unsafe fn seek(k: &Type, s: usize, w: &World, m: List, key: *const u8) -> (usize, bool) {
+    let (mut a, mut b) = (0, m.len as usize);
+    while a < b {
+        let c = (a + b) / 2;
+        match unsafe { order(k, w, m.ptr.add(c * s), key) } {
+            std::cmp::Ordering::Less => a = c + 1,
+            std::cmp::Ordering::Greater => b = c,
+            std::cmp::Ordering::Equal => return (c, true),
+        }
+    }
+    (a, false)
+}
+/// The item of this key, or nothing. `t` is the type of the map
+pub extern "C" fn item(t: *const Type, m: *const List, key: *const u8) -> *mut u8 {
+    let w = world();
+    unsafe {
+        let Type::Map(k, v) = &*t else { unreachable!() };
+        let (s, m) = (size(k, &w.shapes) + size(v, &w.shapes), m.read_unaligned());
+        let (i, there) = seek(k, s, w, m, key);
+        if there { m.ptr.add(i * s) } else { std::ptr::null_mut() }
+    }
+}
+/// The other things done with a map (`Keyed`). `a` holds the places of the map, the key and the value
+pub extern "C" fn keyed(what: i64, t: *const Type, a: *const *mut u8, out: *mut u8) {
+    let w = world();
+    unsafe {
+        let Type::Map(k, v) = &*t else { unreachable!() };
+        let (ks, vs) = (size(k, &w.shapes), size(v, &w.shapes));
+        let s = ks + vs;
+        let at = a.read().cast::<List>();
+        if what == Keyed::Of as i64 {
+            // `at` is a list made for this map
+            let mut m = at.read_unaligned();
+            let mut ix: Vec<usize> = (0..m.len as usize).collect();
+            let key = |i: usize| m.ptr.add(i * s).cast_const();
+            // the later of two with the same key comes first, and stays
+            if !ix.windows(2).all(|x| order(k, w, key(x[0]), key(x[1])).is_lt()) {
+                ix.sort_by(|a, b| order(k, w, key(*a), key(*b)).then(b.cmp(a)));
+                ix.dedup_by(|b, a| order(k, w, key(*a), key(*b)).is_eq());
+                let p = alloc((ix.len() * s) as i64);
+                for (to, from) in ix.iter().enumerate() {
+                    std::ptr::copy_nonoverlapping(key(*from), p.add(to * s), s);
+                }
+                m = List { ptr: p, len: ix.len() as i64, cap: ix.len() as i64 };
+            }
+            return out.cast::<List>().write_unaligned(m);
+        }
+        let mut m = at.read_unaligned();
+        let key = a.add(1).read();
+        let (i, there) = seek(k, s, w, m, key);
+        if what == Keyed::Remove as i64 {
+            out.cast::<u32>().write_unaligned(u32::from(there));
+            if there {
+                std::ptr::copy_nonoverlapping(m.ptr.add(i * s + ks), out.add(4), vs);
+                std::ptr::copy(m.ptr.add((i + 1) * s), m.ptr.add(i * s), (m.len as usize - i - 1) * s);
+                m.len -= 1;
+                at.write_unaligned(m);
+            }
+            return;
+        }
+        let put = what == Keyed::Insert as i64;
+        if put {
+            // a set says whether the key is new, a map gives the value that was there
+            out.cast::<u32>().write_unaligned(u32::from(there != (**v == Type::Unit)));
+        }
+        if there {
+            if put {
+                std::ptr::copy_nonoverlapping(m.ptr.add(i * s + ks), out.add(4), vs);
+                std::ptr::copy_nonoverlapping(a.add(2).read(), m.ptr.add(i * s + ks), vs);
+            }
+            return;
+        }
+        if m.len == m.cap {
+            grow(at, s as i64, m.len + 1);
+            m = at.read_unaligned();
+        }
+        let p = m.ptr.add(i * s);
+        std::ptr::copy(p, p.add(s), (m.len as usize - i) * s);
+        std::ptr::copy_nonoverlapping(key, p, ks);
+        std::ptr::copy_nonoverlapping(a.add(2).read(), p.add(ks), vs);
+        m.len += 1;
+        at.write_unaligned(m);
+    }
 }
 
 /// Maths. Calls the Rust functions directly, so answers match to the bit.

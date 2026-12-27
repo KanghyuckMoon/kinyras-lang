@@ -62,13 +62,56 @@ fn a_backslash_stays_one() {
     let w = world("escape", "pub const AT: &str = r\"C:\\a \"\";\n".replace("\\a \"\"", "\\a\"").as_str());
     assert!(text(&w, "AT").unwrap().contains("\"C:\\\\a\""));
 }
+const ONE: &str = "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n";
+#[test]
+fn serde_becomes_as_data() {
+    let w = world("data", "#[derive(Serialize, Deserialize, Default)]\n#[serde(rename_all = \"kebab-case\", deny_unknown_fields)]\npub struct Lamp { pub name: String, #[serde(default)] pub on_wall: bool, #[serde(default = \"one\")] pub power: f32, #[serde(rename = \"at\")] pub place: Option<[f32; 3]> }\nfn one() -> f32 { 1.0 }\npub fn read(s: &str) -> Result<Vec<Lamp>, String> { serde_json::from_str(s).map_err(|e| e.to_string()) }\n#[derive(Deserialize)]\npub struct Odd { #[serde(flatten)] pub lamp: Lamp }\n");
+    let p = Program::make(&Types::new(&w), false);
+    let left: Vec<String> = (0..w.items.len()).filter(|i| !p.kept.contains(i)).map(|i| format!("{}: {:?} {:?}", w.items[i].name, p.done[i].gaps, p.out.get(&i))).collect();
+    assert!(left.is_empty(), "{}", left.join("\n"));
+    let t = text(&w, "Lamp").unwrap();
+    for part in ["as data names \"kebab-case\"", "on_wall: bool = false", "power: f32 = one()", "place as \"at\": v3?"] {
+        assert!(t.contains(part), "{part}: {t}");
+    }
+    assert!(!t.contains("open") && text(&w, "read").unwrap().contains("read_json"));
+    assert!(!text(&w, "Odd").unwrap().contains("as data"));
+}
+/// Every rule for strings, maps and reasons, compared with the Rust that it stands for
+#[test]
+fn strings_maps_and_reasons_give_the_same() {
+    let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-words", std::process::id()));
+    let (root, copy) = (dir.join("root"), dir.join("copy"));
+    let code = include_str!("../shadow/words.rs");
+    for (name, text) in [("one/Cargo.toml", ONE), ("one/src/lib.rs", code)] {
+        for to in [&root, &copy] {
+            std::fs::create_dir_all(to.join(name).parent().unwrap()).unwrap();
+            std::fs::write(to.join(name), text).unwrap();
+        }
+    }
+    let w = World::read(&[root.clone()]);
+    let ts = Types::new(&w);
+    let p = Program::make(&ts, false);
+    let left: Vec<String> = (0..w.items.len()).filter(|i| !p.kept.contains(i)).map(|i| format!("{}: {:?} {:?}", w.items[i].name, p.done[i].gaps, p.out.get(&i))).collect();
+    assert!(left.is_empty(), "{}", left.join("\n"));
+    let on = crate::shadow::write(&ts, &p, &root, &copy, &Default::default());
+    let log = dir.join("log");
+    let ok = std::process::Command::new(env!("CARGO")).args(["test", "--offline", "-q"]).current_dir(copy.join("one")).env("KIN_COMPARE_LOG", &log).env("CARGO_TARGET_DIR", dir.join("target")).output().unwrap();
+    assert!(ok.status.success(), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
+    let log = std::fs::read_to_string(log).unwrap();
+    let bad: Vec<String> = log.lines().filter(|l| l.starts_with("bad")).map(|l| format!("{} {l}", w.items[l.split('\t').nth(1).unwrap().parse::<usize>().unwrap()].name)).collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    for i in on {
+        assert!(log.lines().any(|l| l.starts_with(&format!("good\t{i}\t"))), "{} was not compared", w.items[i].name);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// The whole way: a copy whose tests compare, and one that was made wrong on purpose
 #[test]
 fn a_wrong_answer_is_found() {
     let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-compare", std::process::id()));
     let (root, copy) = (dir.join("root"), dir.join("copy"));
     let files = [
-        ("one/Cargo.toml", "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"),
+        ("one/Cargo.toml", ONE),
         ("one/src/lib.rs", "pub fn total(v: &[f32], k: f32) -> f32 {\n    let mut s = 0.0;\n    for x in v { s += x * k; }\n    s\n}\n#[test]\nfn runs() { total(&[1.0, 2.5], 3.0); }\n"),
     ];
     for (name, text) in files {

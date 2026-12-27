@@ -10,15 +10,13 @@ use crate::run::Source;
 use crate::syntax::{Op, Pos};
 use crate::tir::*;
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 const HEAD: &str = r#"// Written by Kinyras. Edit the .kin source, not this file.
 #![allow(unused_mut, unused_variables, unused_parens, unused_braces, unused_labels, unused_imports, unused_assignments, unreachable_code, dead_code, non_snake_case, clippy::all)]
 use std::sync::OnceLock;
 
-/// Named so that serde does not take it for a borrowed string
-pub type Word = &'static str;
 fn vadd<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] + b[k]) }
 fn vsub<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] - b[k]) }
 fn vmul<const N: usize>(a: [f32; N], b: [f32; N]) -> [f32; N] { std::array::from_fn(|k| a[k] * b[k]) }
@@ -99,7 +97,6 @@ fn together<T: Send>(from: i64, to: i64, f: impl Fn(i64) -> Vec<T> + Sync) -> Ve
 /// so an answer from the table is the one that would be computed
 const KEPT: &str = r#"/// Tables of answers, looked up by the arguments
 mod tables {
-    use super::Word;
     pub trait Key {
         fn mix(&self, h: u64) -> u64;
         fn same(&self, o: &Self) -> bool;
@@ -109,13 +106,22 @@ mod tables {
     impl Key for bool { fn mix(&self, h: u64) -> u64 { stir(h, *self as u64) } fn same(&self, o: &Self) -> bool { self == o } }
     impl Key for f32 { fn mix(&self, h: u64) -> u64 { stir(h, self.to_bits() as u64) } fn same(&self, o: &Self) -> bool { self.to_bits() == o.to_bits() } }
     impl Key for f64 { fn mix(&self, h: u64) -> u64 { stir(h, self.to_bits()) } fn same(&self, o: &Self) -> bool { self.to_bits() == o.to_bits() } }
-    impl Key for Word { fn mix(&self, h: u64) -> u64 { self.bytes().fold(stir(h, self.len() as u64), |h, b| stir(h, b as u64)) } fn same(&self, o: &Self) -> bool { self == o } }
+    impl Key for str { fn mix(&self, h: u64) -> u64 { self.bytes().fold(stir(h, self.len() as u64), |h, b| stir(h, b as u64)) } fn same(&self, o: &Self) -> bool { self == o } }
+    impl Key for String { fn mix(&self, h: u64) -> u64 { self[..].mix(h) } fn same(&self, o: &Self) -> bool { self == o } }
     impl<T: Key> Key for [T] { fn mix(&self, h: u64) -> u64 { self.iter().fold(stir(h, self.len() as u64), |h, x| x.mix(h)) } fn same(&self, o: &Self) -> bool { self.len() == o.len() && self.iter().zip(o).all(|(a, b)| a.same(b)) } }
     impl<T: Key> Key for Vec<T> { fn mix(&self, h: u64) -> u64 { self[..].mix(h) } fn same(&self, o: &Self) -> bool { self[..].same(o) } }
     impl<T: Key, const N: usize> Key for [T; N] { fn mix(&self, h: u64) -> u64 { self.iter().fold(h, |h, x| x.mix(h)) } fn same(&self, o: &Self) -> bool { self.iter().zip(o).all(|(a, b)| a.same(b)) } }
     impl<T: Key> Key for Option<T> {
         fn mix(&self, h: u64) -> u64 { self.as_ref().map_or(stir(h, 0), |x| x.mix(stir(h, 1))) }
         fn same(&self, o: &Self) -> bool { match (self, o) { (Some(a), Some(b)) => a.same(b), (None, None) => true, _ => false } }
+    }
+    impl<K: Key, V: Key> Key for std::collections::BTreeMap<K, V> {
+        fn mix(&self, h: u64) -> u64 { self.iter().fold(stir(h, self.len() as u64), |h, (k, v)| v.mix(k.mix(h))) }
+        fn same(&self, o: &Self) -> bool { self.len() == o.len() && self.iter().zip(o).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) }
+    }
+    impl<K: Key> Key for std::collections::BTreeSet<K> {
+        fn mix(&self, h: u64) -> u64 { self.iter().fold(stir(h, self.len() as u64), |h, k| k.mix(h)) }
+        fn same(&self, o: &Self) -> bool { self.len() == o.len() && self.iter().zip(o).all(|(a, b)| a.same(b)) }
     }
     /// Every thread has its own table. It is emptied and left alone when the arguments hardly ever come back
     pub struct Kept<K, V> { at: Vec<Option<(K, V)>>, hits: std::cell::Cell<u64>, misses: u64, off: bool }
@@ -206,6 +212,7 @@ fn words(p: &Program, t: &Type) -> String {
         Type::Opt(t) => format!("{}?", words(p, t)),
         Type::List(t) => format!("[{}]", words(p, t)),
         Type::Array(t, n) => format!("[{}; {n}]", words(p, t)),
+        Type::Map(k, v) => format!("map<{}, {}>", words(p, k), words(p, v)),
         t => format!("{t:?}"),
     }
 }
@@ -218,7 +225,7 @@ pub fn hosts(p: &Program) -> Vec<usize> {
 /// Whether the bytes are the whole value, in every program
 fn packs(p: &Program, t: &Type) -> bool {
     match t {
-        Type::Str | Type::List(_) => false,
+        Type::Str | Type::List(_) | Type::Map(..) => false,
         Type::Shape(i) => p.shapes[*i].choice.is_empty() && p.shapes[*i].fields.iter().all(|f| packs(p, &f.1)),
         Type::Opt(t) | Type::Array(t, _) => packs(p, t),
         Type::Tuple(v) => v.iter().all(|t| packs(p, t)),
@@ -251,6 +258,12 @@ struct Out<'a> {
     small: Cell<bool>,
     /// `T!` was written
     tried: Cell<bool>,
+    /// lines of `text::OPS` that were written
+    texts: BTreeSet<usize>,
+    /// names of the items of a map: they are references to them
+    items: HashSet<Id>,
+    /// Places in lists that are computed from the list that changes, for the lines before the statement. None where there is no such line
+    held: Option<Vec<String>>,
     /// the sources, for Rust that people go on to edit (`crate::plain`)
     plain: Option<&'a [Source]>,
     /// the comments of these lines are written
@@ -264,36 +277,14 @@ pub(crate) fn word(n: &str) -> String {
 
 /// Added when the program can fail (`T!`): `Result` read the way every other choice is read
 const TRIED: &str = r#"
-trait KinTried<T> { fn kin_tag(&self) -> i64; fn Ok__0(&self) -> &T; fn Err__0(&self) -> &Word; }
-impl<T> KinTried<T> for Result<T, Word> {
+trait KinTried<T, E> { fn kin_tag(&self) -> i64; fn Ok__0(&self) -> &T; fn Err__0(&self) -> &E; }
+impl<T, E> KinTried<T, E> for Result<T, E> {
     #[inline(always)] fn kin_tag(&self) -> i64 { self.is_err() as i64 }
     #[inline(always)] fn Ok__0(&self) -> &T { match self { Ok(x) => x, _ => unreachable!() } }
-    #[inline(always)] fn Err__0(&self) -> &Word { match self { Err(x) => x, _ => unreachable!() } }
+    #[inline(always)] fn Err__0(&self) -> &E { match self { Err(x) => x, _ => unreachable!() } }
 }
 "#;
 /// Every value that can be called (and the checks, if `tests`) as one file.
-/// Added when the program has shapes for files (`as data`)
-const WORDS: &str = r#"
-/// A string that stays until the program ends, as strings of this file must. The same text is kept only once
-pub fn kin_word(s: &str) -> Word {
-    static ALL: std::sync::Mutex<std::collections::BTreeSet<Word>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(x) = all.get(s) { return x; }
-    let x: Word = s.to_string().leak();
-    all.insert(x);
-    x
-}
-/// Reads types with strings inside: serde takes a `&'static str` only out of a text that stays
-trait KinRead: Sized { fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error>; }
-struct KinAs<T>(T);
-impl<'de, T: KinRead> serde::Deserialize<'de> for KinAs<T> { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { T::read(d).map(KinAs) } }
-impl KinRead for Word { fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { <String as serde::Deserialize>::deserialize(d).map(|s| kin_word(&s)) } }
-impl<T: KinRead> KinRead for Vec<T> { fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(<Vec<KinAs<T>> as serde::Deserialize>::deserialize(d)?.into_iter().map(|x| x.0).collect()) } }
-impl<T: KinRead> KinRead for Option<T> { fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(<Option<KinAs<T>> as serde::Deserialize>::deserialize(d)?.map(|x| x.0)) } }
-macro_rules! kin_read { ($([$($g:tt)*] $t:ty,)*) => { $(impl<$($g)*> KinRead for $t { fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { serde::Deserialize::deserialize(d) } })* } }
-kin_read! { [] bool, [] i64, [] u8, [] u16, [] u32, [] i32, [] f32, [] f64, }
-"#;
-
 /// `json`: lets serde read and write all shapes, not only those written `as data`.
 pub fn export(p: &Program, tests: bool, json: bool) -> String {
     write(p, tests, if json { Serde::All } else { Serde::Said }, Vec::new(), false, None)
@@ -328,7 +319,7 @@ pub fn export_plug(p: &Program, entries: &[&str]) -> Result<String, String> {
 /// The program as the source of such a library
 pub fn library(p: &Program, entries: &[&str]) -> Result<String, String> {
     let live = plugs(p, entries)?;
-    let mut o = Out { p, plug: true, live, names: names(p), s: write(p, false, Serde::None, Vec::new(), false, None), deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), plain: None, said: BTreeSet::new() };
+    let mut o = Out { p, plug: true, live, names: names(p), s: write(p, false, Serde::None, Vec::new(), false, None), deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
     o.library();
     Ok(o.s)
 }
@@ -394,14 +385,24 @@ fn reached(p: &Program, mut want: Vec<usize>) -> BTreeSet<usize> {
     }
     all
 }
-/// A type with a string inside that is not in a shape
-fn wordy(t: &Type) -> bool {
-    match t {
-        Type::Str => true,
-        Type::List(t) | Type::Opt(t) | Type::Array(t, _) => wordy(t),
-        Type::Tuple(v) => v.iter().any(wordy),
-        _ => false,
+/// The shapes that are keys of maps
+fn key_shapes(p: &Program) -> BTreeSet<usize> {
+    fn look(p: &Program, t: &Type, key: bool, out: &mut BTreeSet<usize>) {
+        match t {
+            Type::Map(k, v) => {
+                look(p, k, true, out);
+                look(p, v, key, out);
+            }
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(p, t, key, out),
+            Type::Tuple(v) => v.iter().for_each(|t| look(p, t, key, out)),
+            Type::Shape(i) if key && out.insert(*i) => p.shapes[*i].fields.iter().for_each(|f| look(p, &f.1, true, out)),
+            _ => {}
+        }
     }
+    let mut out = BTreeSet::new();
+    p.shapes.iter().flat_map(|s| &s.fields).for_each(|f| look(p, &f.1, false, &mut out));
+    p.funcs.iter().for_each(|f| f.locals.iter().map(|l| &l.ty).chain([&f.ret]).for_each(|t| look(p, t, false, &mut out)));
+    out
 }
 fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, plain: Option<&[Source]>) -> String {
     let std = |k: usize| plain.is_some_and(|f| f[p.funcs[k].pos.file as usize].name == "std.kin");
@@ -422,8 +423,7 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     if all.iter().any(|k| !p.funcs[*k].pars.is_empty()) {
         head += TOGETHER;
     }
-    let mut o = Out { p, plug, live, names: names(p), s: head, deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), plain: None, said: BTreeSet::new() };
-    let calls = |f: &dyn Fn(&K) -> bool| all.iter().filter_map(|k| p.funcs[*k].body.as_ref()).any(|b| { let mut x = false; each(b, &mut |e| x |= f(&e.k)); x });
+    let mut o = Out { p, plug, live, names: names(p), s: head, deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
     o.plain = plain;
     if plain.is_some() {
         o.names = names_plain(p);
@@ -435,21 +435,19 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
         }
         all.iter().copied().filter(|k| std(*k)).for_each(|k| o.func(k));
     }
-    if p.shapes.iter().any(data) || calls(&|k| matches!(k, K::Data(..))) {
-        o.s += WORDS;
-        o.tuples_read();
-    }
     if plain.is_some() {
         o.s += crate::plain::SPLIT;
     }
+    let keys = key_shapes(p);
+    let keyed = |s: &Shape| p.shapes.iter().position(|x| x.name == s.name).is_some_and(|i| keys.contains(&i));
     for s in p.shapes.iter().filter(|s| !s.choice.is_empty() && !s.tried()) {
         o.above_shape(&s.name);
-        o.choice(s, data(s));
+        o.choice(s, data(s), keyed(s));
     }
     for s in p.shapes.iter().filter(|s| s.choice.is_empty()) {
         let copy = s.fields.iter().all(|f| f.1.plain(&p.shapes));
         o.above_shape(&s.name);
-        let _ = write!(o.s, "\n#[derive(Clone, Debug, PartialEq{}{})]\n{}pub struct {} {{\n", if copy { ", Copy" } else { "" }, if data(s) { ", serde::Serialize, serde::Deserialize" } else { "" }, if data(s) && s.form.as_ref().is_some_and(|f| !f.open) { "#[serde(deny_unknown_fields)]\n" } else { "" }, s.name);
+        let _ = write!(o.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{}pub struct {} {{\n", if copy { ", Copy" } else { "" }, if keyed(s) { ", Eq, PartialOrd, Ord" } else { "" }, if data(s) { ", serde::Serialize, serde::Deserialize" } else { "" }, if data(s) && s.form.as_ref().is_some_and(|f| !f.open) { "#[serde(deny_unknown_fields)]\n" } else { "" }, s.name);
         for (k, (n, _)) in s.fields.iter().enumerate() {
             let said = if data(s) { o.said(s, k) } else { String::new() };
             if !said.is_empty() {
@@ -478,6 +476,12 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     } else if !o.live.is_empty() {
         o.swaps(hosts(p));
     }
+    if !o.texts.is_empty() {
+        o.s.push('\n');
+        for n in std::mem::take(&mut o.texts) {
+            let _ = writeln!(o.s, "{}", (crate::text::OPS[n].source)());
+        }
+    }
     if o.tried.get() {
         o.s += TRIED;
     }
@@ -494,9 +498,9 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     o.s
 }
 
-/// How Rust copies it. A list may be a part of another, which has no `clone`
+/// How Rust copies it. A list or a string may be a part of another, which has no `clone`
 fn copied(t: &Type) -> &'static str {
-    if matches!(t, Type::List(_)) { "to_vec()" } else { "clone()" }
+    match t { Type::List(_) => "to_vec()", Type::Str => "to_string()", _ => "clone()" }
 }
 /// The expression inside blocks without lines
 fn bare(e: &E) -> &E {
@@ -575,7 +579,7 @@ impl Out<'_> {
     }
     /// How serde reads and writes field `k`
     fn said(&self, s: &Shape, k: usize) -> String {
-        let (name, t) = &s.fields[k];
+        let name = &s.fields[k].0;
         let short = if s.choice.is_empty() { name } else { s.short(k) };
         let mut v = Vec::new();
         let tuple = s.choice.iter().any(|a| a.tuple && a.fields.contains(&k));
@@ -586,21 +590,14 @@ impl Out<'_> {
         let own = s.choice.is_empty() && s.defaults[k].is_some() && s.form.is_some();
         if own {
             v.push(format!("default = \"{}__new\"", word(&format!("{}.{name}", s.name))));
-        } else if !tuple && wordy(t) && matches!(t, Type::Opt(_)) {
-            // without this a missing field is only `None` where serde reads the type itself
-            v.push("default".into());
         }
         if s.form.as_ref().is_some_and(|f| f.omit[k]) {
             v.push(if own { format!("skip_serializing_if = \"{}__same\"", word(&format!("{}.{name}", s.name))) } else { "skip_serializing_if = \"Option::is_none\"".into() });
         }
-        if wordy(t) {
-            v.push("deserialize_with = \"KinRead::read\"".into());
-        }
         if v.is_empty() { String::new() } else { format!("#[serde({})]", v.join(", ")) }
     }
-    /// The functions that `said` names, and how lists of the shape are read
+    /// The functions that `said` names
     fn defaults(&mut self, s: &Shape) {
-        let _ = writeln!(self.s, "kin_read! {{ [] {}, }}", s.name);
         if s.form.is_none() || !s.choice.is_empty() {
             return;
         }
@@ -610,44 +607,6 @@ impl Out<'_> {
             if s.form.as_ref().unwrap().omit[k] {
                 let _ = writeln!(self.s, "fn {f}__same(x: &{t}) -> bool {{ x == {f}() }}");
             }
-        }
-    }
-    /// Tuples and arrays with strings or shapes inside are read part by part
-    fn tuples_read(&mut self) {
-        let mut n = BTreeSet::new();
-        fn look(t: &Type, n: &mut BTreeSet<usize>) {
-            match t {
-                Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(t, n),
-                Type::Tuple(v) => {
-                    n.insert(v.len());
-                    v.iter().for_each(|t| look(t, n));
-                }
-                _ => {}
-            }
-        }
-        let mut arrays = BTreeSet::new();
-        fn row(t: &Type, n: &mut BTreeSet<usize>) {
-            match t {
-                Type::Array(t, k) => { n.insert(*k); row(t, n) }
-                Type::V2 => { n.insert(2); }
-                Type::V3 => { n.insert(3); }
-                Type::List(t) | Type::Opt(t) => row(t, n),
-                Type::Tuple(v) => v.iter().for_each(|t| row(t, n)),
-                _ => {}
-            }
-        }
-        for f in self.p.shapes.iter().filter(|s| s.form.is_some() || s.tried()).flat_map(|s| &s.fields) {
-            look(&f.1, &mut n);
-            row(&f.1, &mut arrays);
-        }
-        for n in n {
-            let v: Vec<String> = (0..n).map(|k| format!("T{k}")).collect();
-            let of = |f: &dyn Fn(&String) -> String| v.iter().map(f).collect::<Vec<_>>().join(", ");
-            let _ = writeln!(self.s, "impl<{}> KinRead for ({},) {{ fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {{ let v = <({},) as serde::Deserialize>::deserialize(d)?; Ok(({},)) }} }}",
-                of(&|t| format!("{t}: KinRead")), of(&|t| t.clone()), of(&|t| format!("KinAs<{t}>")), (0..n).map(|k| format!("v.{k}.0")).collect::<Vec<_>>().join(", "));
-        }
-        for n in arrays.into_iter().filter(|n| *n <= 32) {
-            let _ = writeln!(self.s, "kin_read! {{ [T: serde::de::DeserializeOwned] [T; {n}], }}");
         }
     }
     fn data(&mut self, d: Data, e: &E, x: &E) -> String {
@@ -661,12 +620,11 @@ impl Out<'_> {
         if d.reads() {
             let Type::Shape(i) = e.ty else { unreachable!() };
             let t = &self.p.shapes[i].fields[1].1;
-            let (t, x) = (self.ty(t), self.val(x));
-            return format!("{krate}::{name}::<KinAs<{t}>>({x}).map(|x| x.0).map_err(|e| kin_word(&e.to_string()))");
+            let (t, x) = (self.ty(t), self.refer(x));
+            return format!("{krate}::{name}::<{t}>({x}).map_err(|e| e.to_string())");
         }
         let x = self.place(x, false);
-        let x = format!("{krate}::{name}(&{x})");
-        if d == Data::WriteToml { format!("{x}.map(|s| kin_word(&s)).map_err(|e| kin_word(&e.to_string()))") } else { format!("kin_word(&{x}.unwrap())") }
+        format!("{krate}::{name}(&{x}){}", if d == Data::WriteToml { ".map_err(|e| e.to_string())" } else { ".unwrap()" })
     }
     /// The order of two keys at these places
     fn order(&self, t: &Type, a: &str, b: &str) -> String {
@@ -681,7 +639,7 @@ impl Out<'_> {
         }
     }
     /// A choice is an enum. Code reads its number and its fields through functions; a field is only read after the number was looked at
-    fn choice(&mut self, s: &Shape, json: bool) {
+    fn choice(&mut self, s: &Shape, json: bool, keyed: bool) {
         let copy = s.fields.iter().all(|f| f.1.plain(&self.p.shapes));
         let simple = s.fields.len() == 1;
         let mut how: Vec<String> = Vec::new();
@@ -690,7 +648,7 @@ impl Out<'_> {
             how.extend(f.tag.iter().map(|t| format!("tag = {t:?}")));
         }
         let how = if how.is_empty() { String::new() } else { format!("#[serde({})]\n", how.join(", ")) };
-        let _ = write!(self.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{how}pub enum {} {{\n", if copy { ", Copy" } else { "" }, if simple { ", Eq, Hash" } else { "" }, if json { ", serde::Serialize, serde::Deserialize" } else { "" }, s.name);
+        let _ = write!(self.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{how}pub enum {} {{\n", if copy { ", Copy" } else { "" }, match (simple, keyed) { (true, true) => ", Eq, Hash, PartialOrd, Ord", (true, _) => ", Eq, Hash", (_, true) => ", Eq, PartialOrd, Ord", _ => "" }, if json { ", serde::Serialize, serde::Deserialize" } else { "" }, s.name);
         for a in &s.choice {
             if let (true, Some(f)) = (json, &s.form) {
                 let key = &f.alts[s.choice.iter().position(|x| x.name == a.name).unwrap()];
@@ -727,6 +685,7 @@ impl Out<'_> {
         fn look(p: &Program, t: &Type, shapes: &mut BTreeSet<usize>, tuples: &mut BTreeSet<usize>) {
             match t {
                 Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(p, t, shapes, tuples),
+                Type::Map(k, v) => [k, v].into_iter().for_each(|t| look(p, t, shapes, tuples)),
                 Type::Tuple(v) => {
                     tuples.insert(v.len());
                     v.iter().for_each(|t| look(p, t, shapes, tuples));
@@ -774,7 +733,7 @@ impl Out<'_> {
     fn kept(&mut self, k: usize) {
         let f = &self.p.funcs[k];
         self.f = k;
-        let (n, t, name) = (f.places.unwrap(), self.ty(&f.ret), &self.names[k]);
+        let (n, t, name) = (f.places.unwrap(), self.ty(&f.ret), self.names[k].clone());
         // a list lies beside the count of its readers, one step away instead of two
         let v = match &f.ret { r if r.flat() => t, Type::List(e) => format!("std::rc::Rc<[{}]>", self.ty(e)), _ => format!("std::rc::Rc<{t}>") };
         let args: Vec<(String, String, &Type)> = f.params.iter().enumerate().map(|(n, p)| (self.local(p.0), self.param(k, n), &f.locals[p.0].ty)).collect();
@@ -785,12 +744,13 @@ impl Out<'_> {
             if e.plain(&self.p.shapes) { format!("tables::again(T.with(|t| t.borrow_mut().leave(at)), {call})") } else { format!("std::rc::Rc::from({call})") }
         } else { format!("std::rc::Rc::new({call})") };
         let hash = args.iter().fold("0".to_string(), |h, a| format!("tables::Key::mix({}{}, {h})", if a.2.flat() { "&" } else { "" }, a.0));
-        let same = list(&|n, a| format!("tables::Key::same(&k.{n}{}, {}{})", if matches!(a.2, Type::List(_)) { "[..]" } else { "" }, if a.2.flat() { "&" } else { "" }, a.0), " && ");
-        let own = list(&|_, a| if matches!(a.2, Type::List(_)) { format!("{}.to_vec()", a.0) } else { format!("{}.clone()", a.0) }, ", ");
+        let old = self.own("k");
+        let same = list(&|n, a| format!("tables::Key::same(&{old}.{n}{}, {}{})", if matches!(a.2, Type::List(_) | Type::Str) { "[..]" } else { "" }, if a.2.flat() { "&" } else { "" }, a.0), " && ");
+        let own = list(&|_, a| format!("{}.{}", a.0, copied(a.2)), ", ");
         // an answer kept from before a swap would be the old one
         let live = if self.live.is_empty() { String::new() } else { format!("    #[cfg(feature = \"live\")]\n    return {};\n", if f.ret.flat() { call.clone() } else if matches!(f.ret, Type::List(_)) { format!("std::rc::Rc::from({call})") } else { format!("std::rc::Rc::new({call})") }) };
         let _ = write!(self.s, "\nfn {name}__kept({}) -> {v} {{\n{live}    thread_local! {{ static T: std::cell::RefCell<tables::Kept<({},), {v}>> = const {{ std::cell::RefCell::new(tables::Kept::new()) }}; }}
-    let at = tables::room({hash}, {n});\n    if let Some(v) = T.with(|t| t.borrow().get(at, |k| {same})) {{ return v; }}\n    let v: {v} = {made};
+    let at = tables::room({hash}, {n});\n    if let Some(v) = T.with(|t| t.borrow().get(at, |{old}| {same})) {{ return v; }}\n    let v: {v} = {made};
     T.with(|t| t.borrow_mut().put({n}, at, || ({own},), v.clone()));\n    v\n}}\n",
             list(&|_, a| format!("{}: {}", a.0, a.1), ", "), args.iter().map(|a| self.ty(a.2)).collect::<Vec<_>>().join(", "));
     }
@@ -817,7 +777,7 @@ impl Out<'_> {
                 format!("{}a{n}", if a.ty.flat() { "" } else { "&" })
             }
             _ if a.ty.flat() => self.val(a),
-            _ => format!("&{}", self.place(a, false)),
+            _ => self.refer(a),
         }).collect();
         let call = format!("{}{}({})", self.names[k], if self.p.funcs[k].places.is_some() { "__kept" } else { "" }, a.join(", "));
         if first.is_empty() { call } else { format!("{{ {first}{call} }}") }
@@ -829,6 +789,7 @@ impl Out<'_> {
         match &f.locals[i].ty {
             t if inout => format!("&mut {}", self.ty(t)),
             Type::List(e) => format!("&[{}]", self.ty(e)),
+            Type::Str => "&str".into(),
             t if t.flat() => self.ty(t),
             t => format!("&{}", self.ty(t)),
         }
@@ -867,6 +828,7 @@ impl Out<'_> {
                 Type::Shape(i) => p.shapes[*i].fields.iter().for_each(|f| look(p, &f.1, seen)),
                 Type::Tuple(v) => v.iter().for_each(|t| look(p, t, seen)),
                 Type::Opt(t) | Type::List(t) | Type::Array(t, _) => look(p, t, seen),
+                Type::Map(k, v) => [k, v].into_iter().for_each(|t| look(p, t, seen)),
                 _ => {}
             }
         }
@@ -980,14 +942,17 @@ impl Out<'_> {
             Type::F64 => "f64".into(),
             Type::V2 => "[f32; 2]".into(),
             Type::V3 => "[f32; 3]".into(),
-            Type::Str => "Word".into(),
+            Type::Str => "String".into(),
+            Type::Map(k, v) if **v == Type::Unit => format!("std::collections::BTreeSet<{}>", self.ty(k)),
+            Type::Map(k, v) => format!("std::collections::BTreeMap<{}, {}>", self.ty(k), self.ty(v)),
             Type::List(t) => format!("Vec<{}>", self.ty(t)),
             Type::Array(t, n) => format!("[{}; {n}]", self.ty(t)),
             Type::Opt(t) => format!("Option<{}>", self.ty(t)),
             Type::Tuple(v) => format!("({},)", v.iter().map(|t| self.ty(t)).collect::<Vec<_>>().join(", ")),
             Type::Shape(i) if self.p.shapes[*i].tried() => {
                 self.tried.set(true);
-                format!("Result<{}, Word>", self.ty(&self.p.shapes[*i].fields[1].1))
+                let f = &self.p.shapes[*i].fields;
+                format!("Result<{}, {}>", self.ty(&f[1].1), self.ty(&f[2].1))
             }
             Type::Shape(i) => self.p.shapes[*i].name.clone(),
         }
@@ -1003,6 +968,9 @@ impl Out<'_> {
         format!("{n}__l{}", 1_000_000 + self.count)
     }
     fn line(&mut self, s: &str) {
+        for h in self.held.as_mut().map(std::mem::take).unwrap_or_default() {
+            self.line(&h);
+        }
         self.s.extend(std::iter::repeat_n("    ", self.deep));
         self.s += s;
         self.s.push('\n');
@@ -1013,6 +981,7 @@ impl Out<'_> {
         self.f = k;
         self.lean = lean(f, &self.p.funcs);
         self.few.clear();
+        self.items.clear();
         let name = self.names[k].clone();
         self.s.push('\n');
         if self.plain.is_some() {
@@ -1062,7 +1031,7 @@ impl Out<'_> {
         }
         let once = f.params.is_empty() && !self.p.checks.iter().any(|c| c.1 == k);
         self.deep = 1 + usize::from(once);
-        self.inside(body);
+        self.wanted(body, &f.ret);
         self.deep = 0;
         if once {
             self.line("    })");
@@ -1077,6 +1046,13 @@ impl Out<'_> {
                 let v = self.val(e);
                 self.line(&v);
             }
+        }
+    }
+    /// The same where nothing is wanted: an answer that the lines end with is dropped
+    fn wanted(&mut self, e: &E, whole: &Type) {
+        self.inside(e);
+        if *whole == Type::Unit && !matches!(e.ty, Type::Unit | Type::Never) && self.s.pop().is_some() {
+            self.s += ";\n";
         }
     }
     /// Lines and a last value. If the last value is a name made here, it is moved out, not copied
@@ -1094,8 +1070,10 @@ impl Out<'_> {
     /// The lines written inside `{ }`
     fn body(&mut self, f: impl FnOnce(&mut Self)) -> String {
         let old = std::mem::take(&mut self.s);
+        let held = self.held.replace(Vec::new());
         self.deep += 1;
         f(self);
+        self.held = held;
         self.deep -= 1;
         let s = std::mem::replace(&mut self.s, old);
         format!("{{\n{s}{}}}", "    ".repeat(self.deep))
@@ -1134,6 +1112,13 @@ impl Out<'_> {
     }
     fn stmt(&mut self, s: &S) {
         match s {
+            S::Let(id, E { k: K::Map(Keyed::Items, m), .. }) => {
+                let Type::Map(k, v) = &m[0].ty else { unreachable!() };
+                let t = if **v == Type::Unit { format!("&{}", self.ty(k)) } else { format!("(&{}, &{})", self.ty(k), self.ty(v)) };
+                let line = format!("let {}: Vec<{t}> = {}.iter().collect();", self.local(*id), self.place(&m[0], false));
+                self.items.insert(*id);
+                self.line(&line);
+            }
             S::Let(id, e) => {
                 let l = &self.p.funcs[self.f].locals[*id];
                 let reads = self.lean.reads.contains(id);
@@ -1182,7 +1167,9 @@ impl Out<'_> {
                 self.looped(&head, v);
             }
             S::While(c, v) => {
+                let held = self.held.take();
                 let head = if matches!(c.k, K::B(true)) { "loop".into() } else { format!("while {}", self.val(c)) };
+                self.held = held;
                 self.looped(&head, v);
             }
             S::Break => {
@@ -1247,6 +1234,16 @@ impl Out<'_> {
     fn place(&mut self, e: &E, change: bool) -> String {
         match &e.k {
             K::Local(i) => if self.points(*i) { format!("(*{})", self.local(*i)) } else { self.local(*i) },
+            // a key or a value, by the reference among the items of a map
+            K::Field(a, k) if matches!(&a.k, K::At(l, ..) if matches!(l.k, K::Local(i) if self.items.contains(&i))) => {
+                let K::At(l, i, _) = &a.k else { unreachable!() };
+                let i = self.val(i);
+                format!("(*{}[kin_index({i})].{k})", self.place(l, false))
+            }
+            K::At(l, i, _) if matches!(l.k, K::Local(i) if self.items.contains(&i)) => {
+                let i = self.val(i);
+                format!("(*{}[kin_index({i})])", self.place(l, false))
+            }
             K::Field(a, k) => {
                 let p = self.place(a, change);
                 match &a.ty {
@@ -1257,9 +1254,23 @@ impl Out<'_> {
             }
             K::Comp(a, k) => format!("{}[{k}]", self.place(a, change)),
             K::CompAt(a, i, _) | K::At(a, i, _) => {
-                let i = self.val(i);
-                format!("{}[kin_index({i})]", self.place(a, change))
+                let (root, mut same) = (a.root(), false);
+                each(i, &mut |e| same |= change && root.is_some() && matches!(e.k, K::Local(i) if Some(i) == root));
+                let mut i = format!("kin_index({})", self.val(i));
+                if let (true, Some(h)) = (same, &mut self.held) {
+                    // `v[len(v) - 1].tags` cannot be borrowed for a change while `v` is read
+                    self.count += 1;
+                    h.push(format!("let at{} = {i};", self.count));
+                    i = format!("at{}", self.count);
+                }
+                format!("{}[{i}]", self.place(a, change))
             }
+            K::Key(a, k, _) => {
+                let k = self.refer(k);
+                format!("(*{}.{}({k}).expect(\"there is no such key in the map\"))", self.place(a, change), if change { "get_mut" } else { "get" })
+            }
+            K::S(x) => format!("(*{x:?})"),
+            K::Text(n, v) if crate::text::OPS[*n].part => format!("(*{})", self.text(*n, v)),
             K::Unwrap(a, _) => format!("(*{}.{}().unwrap())", self.place(a, change), if change { "as_mut" } else { "as_ref" }),
             K::Call(k, v) if v.is_empty() && self.fixed(*k) => self.names[*k].clone(),
             K::Call(k, v) if v.is_empty() && e.place() => format!("(*{}())", self.names[*k]),
@@ -1272,6 +1283,57 @@ impl Out<'_> {
             }
             _ => format!("({})", self.val(e)),
         }
+    }
+    /// Text used as a reference that is only read
+    fn refer(&mut self, e: &E) -> String {
+        match &e.k {
+            K::S(x) => format!("{x:?}"),
+            K::Text(n, v) if crate::text::OPS[*n].part => self.text(*n, v),
+            _ => format!("&{}", self.place(e, false)),
+        }
+    }
+    fn text(&mut self, n: usize, v: &[E]) -> String {
+        self.texts.insert(n);
+        let v: Vec<String> = v.iter().map(|a| if a.ty.flat() { self.val(a) } else { self.refer(a) }).collect();
+        format!("kin_{}({})", crate::text::OPS[n].name, v.join(", "))
+    }
+    fn format(&mut self, s: &str, v: &[E]) -> String {
+        let counts: Vec<String> = crate::text::pieces(s).unwrap_or_default().into_iter().filter_map(|p| p.1).flat_map(|h| [h.width, h.digits]).filter(|n| n.ends_with('$')).collect();
+        let v: Vec<String> = v.iter().enumerate().map(|(i, a)| match &a.k {
+            K::S(x) => format!(", {x:?}"),
+            _ if counts.contains(&format!("{i}$")) => format!(", kin_index({})", self.val(a)),
+            _ if a.ty.flat() => format!(", {}", self.val(a)),
+            _ => format!(", {}", self.refer(a)),
+        }).collect();
+        format!("format!({s:?}{})", v.concat())
+    }
+    /// What is done with a map
+    fn keyed(&mut self, k: Keyed, t: &Type, v: &[E]) -> String {
+        if k == Keyed::Of {
+            let t = self.ty(t).replacen('<', "::<", 1);
+            if matches!(&v[0].k, K::List(x) if x.is_empty()) {
+                return format!("{t}::new()");
+            }
+            return format!("{}.into_iter().collect::<{}>()", self.val(&v[0]), t.replacen("::<", "<", 1));
+        }
+        let set = matches!(&v[0].ty, Type::Map(_, v) if **v == Type::Unit);
+        if matches!(k, Keyed::Get | Keyed::Has) {
+            let k2 = self.refer(&v[1]);
+            let m = self.place(&v[0], false);
+            return if k == Keyed::Get { format!("{m}.get({k2}).cloned()") } else { format!("{m}.{}({k2})", if set { "contains" } else { "contains_key" }) };
+        }
+        let key = self.val(&v[1]);
+        let k2 = self.own("k");
+        let v2 = self.own("v");
+        let value = if set || k == Keyed::Remove { String::new() } else { format!("let {v2} = {}; ", self.val(&v[2])) };
+        let m = self.place(&v[0], true);
+        let then = match k {
+            Keyed::Remove => format!("remove(&{k2})"),
+            Keyed::Insert if set => format!("insert({k2})"),
+            Keyed::Insert => format!("insert({k2}, {v2})"),
+            _ => format!("entry({k2}).or_insert({v2});"),
+        };
+        format!("{{ let {k2} = {key}; {value}{m}.{then} }}")
     }
     fn many(&mut self, v: &[E]) -> String {
         v.iter().map(|e| self.val(e)).collect::<Vec<_>>().join(", ")
@@ -1292,18 +1354,24 @@ impl Out<'_> {
                 if *x < 0 { format!("({x}{t})") } else { format!("{x}{t}") }
             }
             K::B(x) => x.to_string(),
-            K::S(x) => format!("{x:?}"),
-            K::Field(..) | K::Comp(..) | K::At(..) | K::CompAt(..) | K::Unwrap(..) => {
+            K::S(x) => if x.is_empty() { "String::new()".into() } else { format!("{x:?}.to_string()") },
+            K::Field(..) | K::Comp(..) | K::At(..) | K::CompAt(..) | K::Unwrap(..) | K::Key(..) => {
                 let p = self.place(e, false);
                 if e.ty.flat() { p } else { format!("{p}.{}", copied(&e.ty)) }
             }
-            K::Slice(..) => format!("{}.to_vec()", self.place(e, false)),
+            K::Slice(..) => format!("{}.{}", self.place(e, false), copied(&e.ty)),
+            K::Text(n, v) => {
+                let s = self.text(*n, v);
+                if crate::text::OPS[*n].part { format!("{s}.to_string()") } else { s }
+            }
+            K::Format(s, v) => self.format(s, v),
+            K::Map(k, v) => self.keyed(*k, &e.ty, v),
             K::Copy(a) => {
                 let p = self.place(a, false);
                 if self.lean.moves.contains(&std::ptr::from_ref(e)) { p } else { format!("{p}.{}", copied(&a.ty)) }
             }
             K::Bin(op, a, b, _) => {
-                let (x, y) = if a.ty.flat() { (self.val(a), self.val(b)) } else { (self.place(a, false), self.place(b, false)) };
+                let (x, y) = if a.ty.flat() { (self.val(a), self.val(b)) } else if a.ty == Type::Str { (self.place(a, false) + "[..]", self.place(b, false) + "[..]") } else { (self.place(a, false), self.place(b, false)) };
                 let vec = |t: &Type| matches!(t, Type::V2 | Type::V3);
                 let sign = match op {
                     Op::Add => "+",
@@ -1372,11 +1440,11 @@ impl Out<'_> {
             K::IsSome(a) => format!("{}.is_some()", self.place(a, false)),
             K::If(c, a, b) => {
                 let c = self.val(c);
-                let a = self.body(|o| o.inside(a));
+                let a = self.body(|o| o.wanted(a, &e.ty));
                 if matches!(&b.k, K::Block(None, v, None) if v.is_empty()) {
                     return format!("if {c} {a}");
                 }
-                let b = self.body(|o| o.inside(b));
+                let b = self.body(|o| o.wanted(b, &e.ty));
                 format!("(if {c} {a} else {b})")
             }
             K::Block(l, v, last) => {
@@ -1396,6 +1464,17 @@ impl Out<'_> {
                 }
                 let v = self.own("v");
                 format!("{{ let {v} = {x}; {}.push({v}); }}", self.place(a, true))
+            }
+            K::Append(a, x) if a.ty == Type::Str => {
+                // a string that is added to itself is read before it is borrowed for the change
+                let (to, mut read) = (a.root().map(|i| self.lean.bottom(i)), false);
+                each(x, &mut |e| read |= matches!(e.k, K::Local(i) if Some(self.lean.bottom(i)) == to));
+                if read {
+                    let v = self.own("v");
+                    return format!("{{ let {v} = {}; {}.push_str(&{v}); }}", self.val(x), self.place(a, true));
+                }
+                let x = self.refer(x);
+                format!("{}.push_str({x})", self.place(a, true))
             }
             K::Append(a, x) => {
                 let x = self.val(x);

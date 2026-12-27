@@ -1,0 +1,54 @@
+// failures: T!, Result<T, E>, ? and what turns one into another
+value Bad { Empty, NotNumber(str), Far { n: int, most: int }, }
+
+value number(s: str) -> Result<int, Bad> {
+    if is_empty(s) { return Err(Bad::Empty); }
+    let n: int = parse(s).map_err(|_| Bad::NotNumber(s))?;
+    if n > 100 { return Err(Bad::Far { n, most: 100 }); }
+    Ok(n)
+}
+value said(b: Bad) -> str { match b { Bad::Empty => "nothing", Bad::NotNumber(s) => format!("{s:?} is no number"), Bad::Far { n, most } => format!("{n} > {most}") } }
+value summed(s: str) -> int! {
+    var t = 0;
+    for w in split(s, ",") { t += number(trim(w)).map_err(|b| said(b))?; }
+    Ok(t)
+}
+value at(xs: [int], i: int) -> int? { if i >= 0 && i < len(xs) { Some(xs[i]) } else { None } }
+value pair(xs: [int], i: int) -> (int, int)? { let a = at(xs, i)?; Some((a, at(xs, i + 1)?)) }
+value need(xs: [int], i: int) -> int! { let x = at(xs, i).ok_or("no item")?; let y = at(xs, i + 1).ok_or_else(|| format!("no item {}", i + 1))?; Ok(x + y) }
+value checked(n: int) -> ()! { if n < 0 { return Err(format!("{n} is below 0")); } Ok(()) }
+value add_up(a: int, b: int) -> int! { checked(a)?; checked(b)?; Ok(a + b) }
+value setting(text: str, key: str) -> f32! {
+    for line in lines(text) {
+        let Some((k, v)) = split_once(line, "=") else { continue; };
+        if trim(k) == key { let x: f32 = parse(trim(v))?; return Ok(x); }
+    }
+    Err(format!("`{key}` is not set"))
+}
+value read_all(ss: [str]) -> [int]! { var out: [int] = []; for s in ss { let n: int = s.parse()?; out.push(n); } Ok(out) }
+
+check reasons {
+    must number("7") == Ok(7) && number("") == Err(Bad::Empty) && number("x") == Err(Bad::NotNumber("x"));
+    must number("101") == Err(Bad::Far { n: 101, most: 100 });
+    must summed("1, 2,3") == Ok(6) && summed("1,b") == Err("\"b\" is no number") && summed("1,,2") == Err("nothing") && summed("500") == Err("500 > 100");
+    must add_up(1, 2) == Ok(3) && add_up(1, -2) == Err("-2 is below 0") && add_up(-1, -2) == Err("-1 is below 0");
+    must setting("a = 1\nb=2.5", "b") == Ok(2.5) && setting("a = 1", "c") == Err("`c` is not set") && setting("a = x", "a") == Err("invalid float literal");
+    must read_all(["1", "2"]) == Ok([1, 2]) && read_all(["1", ""]) == Err("cannot parse integer from empty string");
+}
+check turned_into {
+    must pair([1, 2], 0) == Some((1, 2)) && pair([1, 2], 1).is_none();
+    must need([1, 2], 0) == Ok(3) && need([1], 0) == Err("no item 1") && need([], 0) == Err("no item");
+    let r = summed("4"); let e = summed("");
+    must r.is_ok() && !r.is_err() && e.is_err() && ok(r) == Some(4) && ok(e) == None;
+    must (ok(r) ?? 0) == 4 && (ok(e) ?? -1) == -1 && r.unwrap() == 4 && unwrap(r) == 4;
+    must match e { Ok(n) => to_string(n), Err(why) => why } == "nothing";
+    if let Ok(n) = r { must n == 4; } else { must false; }
+    if let Err(why) = e { must len(why) == 7; }
+    must format!("{r:?} {e:?}") == "Ok(4) Err(\"nothing\")";
+    let rows = [for s in ["1", "z"] { number(s) }];
+    must rows[0] == Ok(1) && rows[1].is_err();
+}
+check a_reason_needs_no_type_where_it_is_looked_at_at_once {
+    let r = match map_err({ let x: f32! = parse("a"); x }, |e| e + "!") { Ok(_) => "", Err(e) => e };
+    must r == "invalid float literal!";
+}

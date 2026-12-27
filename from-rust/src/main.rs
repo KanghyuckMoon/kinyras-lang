@@ -1,4 +1,5 @@
 //! Rust to Kinyras. See README.md.
+mod data;
 mod iter;
 mod macros;
 mod marks;
@@ -9,6 +10,7 @@ mod shadow;
 mod tests;
 mod translate;
 mod types;
+mod words;
 mod world;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

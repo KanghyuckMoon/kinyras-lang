@@ -3,13 +3,12 @@
 //! Exported Rust derives serde's traits. Here the same traits are written by hand over the places of values, and make the same calls
 //! as the derived ones, so that text, answers and messages are the same with and without a build.
 //! `tests/serial.rs` compares the two.
-use crate::data::blank;
-use crate::rt::{self, List, World, size, word};
+use crate::rt::{self, List, World, put_text, size, text};
 use crate::syntax;
-use crate::tir::{Alt, Data, Form, Shape, Type};
+use crate::tir::{Alt, Data, Form, Keyed, Shape, Type};
 use serde::de::value::{MapDeserializer, SeqDeserializer};
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor};
-use serde::ser::{Serialize, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleVariant, Serializer};
+use serde::ser::{Serialize, SerializeSeq, SerializeMap, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleVariant, Serializer};
 use serde::{Deserialize, de::Error as _};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -67,9 +66,13 @@ pub fn can(t: &Type, shapes: &[Shape]) -> Result<(), No> {
     let no = |what: String, why: &str, fix: String| Err((what, why.into(), fix));
     match t {
         Type::Unit | Type::Never => no("there is no value to read or write".into(), "it gives nothing", "give it a value".into()),
-        Type::Array(e, n) if *n > 32 || holds(e, shapes, &|t| *t == Type::Str) && !matches!(**e, Type::Shape(_)) => no(format!("files cannot hold {}", t.say(shapes)), "an array in a file has at most 32 items, and no strings", format!("use a list: [{}]", e.say(shapes))),
+        Type::Array(e, n) if *n > 32 => no(format!("files cannot hold {}", t.say(shapes)), "an array in a file has at most 32 items", format!("use a list: [{}]", e.say(shapes))),
         Type::List(t) | Type::Opt(t) | Type::Array(t, _) => can(t, shapes),
         Type::Tuple(v) => v.iter().try_for_each(|t| can(t, shapes)),
+        Type::Map(k, v) if **v != Type::Unit => if **k == Type::Str || k.whole() { can(v, shapes) } else {
+            no(format!("files cannot hold {}", t.say(shapes)), "the names in a file are strings", format!("use map<str, {}>, or a list of pairs", v.say(shapes)))
+        },
+        Type::Map(k, _) => can(k, shapes),
         Type::Shape(i) if shapes[*i].form.is_none() => {
             let n = &shapes[*i].name;
             if shapes[*i].tried() { no(format!("files cannot hold {n}"), "it says whether something worked", "take the answer out first".into()) } else { no(format!("`{n}` is not for files"), "only shapes that say so are read and written, because their names then stand in files", format!("value {n} as data {{ .. }}")) }
@@ -102,19 +105,13 @@ pub fn fits(s: &Shape, shapes: &[Shape]) -> Result<(), No> {
     }
     Ok(())
 }
-fn holds(t: &Type, shapes: &[Shape], what: &dyn Fn(&Type) -> bool) -> bool {
-    what(t) || match t {
-        Type::List(t) | Type::Opt(t) | Type::Array(t, _) => holds(t, shapes, what),
-        Type::Tuple(v) => v.iter().any(|t| holds(t, shapes, what)),
-        _ => false,
-    }
-}
 /// Fields with a default in the shapes that this type holds, in a fixed order
 pub fn given(t: &Type, shapes: &[Shape]) -> Vec<(usize, usize)> {
     fn look(t: &Type, shapes: &[Shape], seen: &mut Vec<usize>) {
         match t {
             Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(t, shapes, seen),
             Type::Tuple(v) => v.iter().for_each(|t| look(t, shapes, seen)),
+            Type::Map(k, v) => [k, v].into_iter().for_each(|t| look(t, shapes, seen)),
             Type::Shape(i) if !seen.contains(i) => {
                 seen.push(*i);
                 shapes[*i].fields.iter().for_each(|f| look(&f.1, shapes, seen));
@@ -167,6 +164,12 @@ impl<'a> At<'a> {
         let f = &self.w.shapes[i].fields;
         self.on(&f[k].1, f[..k].iter().map(|f| size(&f.1, &self.w.shapes)).sum())
     }
+    /// A map was filled as its file has it
+    fn sorted(&self) {
+        if let Type::Map(..) = self.t {
+            rt::keyed(Keyed::Of as i64, self.t, [self.p].as_ptr(), self.p);
+        }
+    }
     fn omitted(&self, i: usize, k: usize) -> bool {
         let s = &self.w.shapes[i];
         let at = self.field(i, k);
@@ -194,7 +197,20 @@ impl Serialize for At<'_> {
             Type::F64 => self.get::<f64>().serialize(s),
             Type::V2 => self.get::<[f32; 2]>().serialize(s),
             Type::V3 => self.get::<[f32; 3]>().serialize(s),
-            Type::Str => rt::text(self.get()).serialize(s),
+            Type::Str => unsafe { text(self.p) }.serialize(s),
+            Type::Map(k, v) => {
+                let x = self.get::<List>();
+                let (ks, n) = (size(k, &self.w.shapes), size(k, &self.w.shapes) + size(v, &self.w.shapes));
+                let at = |i: usize, o: usize, t| At { t, p: unsafe { x.ptr.add(i * n + o) }, ..*self };
+                if **v == Type::Unit {
+                    let mut o = s.serialize_seq(Some(x.len as usize))?;
+                    (0..x.len as usize).try_for_each(|i| o.serialize_element(&at(i, 0, k)))?;
+                    return o.end();
+                }
+                let mut o = s.serialize_map(Some(x.len as usize))?;
+                (0..x.len as usize).try_for_each(|i| o.serialize_entry(&at(i, 0, k), &at(i, ks, v)))?;
+                o.end()
+            }
             Type::List(e) => {
                 let (x, n) = (self.get::<List>(), size(e, &self.w.shapes));
                 let mut o = s.serialize_seq(Some(x.len as usize))?;
@@ -267,7 +283,8 @@ impl<'de> DeserializeSeed<'de> for At<'_> {
             Type::F64 => leaf::<f64, D>(self, d),
             Type::V2 => leaf::<[f32; 2], D>(self, d),
             Type::V3 => leaf::<[f32; 3], D>(self, d),
-            Type::Str => String::deserialize(d).map(|x| self.put(word(&x))),
+            Type::Str => String::deserialize(d).map(|x| unsafe { put_text(&x, self.p) }),
+            Type::Map(_, v) => if **v == Type::Unit { d.deserialize_seq(Whole(self)) } else { d.deserialize_map(Whole(self)) },
             Type::List(_) => d.deserialize_seq(Whole(self)),
             Type::Array(_, n) => d.deserialize_tuple(*n, Whole(self)),
             Type::Opt(_) => d.deserialize_option(Whole(self)),
@@ -293,6 +310,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
             Type::Array(_, n) => write!(f, "an array of length {n}"),
             Type::Tuple(v) => write!(f, "a tuple of size {}", v.len()),
             Type::Opt(_) => f.write_str("option"),
+            Type::Map(_, v) if **v != Type::Unit => f.write_str("a map"),
             Type::Shape(i) => write!(f, "enum {}", self.0.w.shapes[*i].name),
             _ => f.write_str("a sequence"),
         }
@@ -312,7 +330,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
         let (at, shapes) = (self.0, &self.0.w.shapes);
         let parts: Vec<&Type> = match at.t {
-            Type::List(e) => {
+            Type::List(e) | Type::Map(e, _) => {
                 let n = size(e, shapes);
                 let mut x = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
                 loop {
@@ -322,6 +340,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
                     }
                     if a.next_element_seed(At { t: e, p: unsafe { x.ptr.add(x.len as usize * n) }, ..at })?.is_none() {
                         at.put(x);
+                        at.sorted();
                         return Ok(());
                     }
                     x.len += 1;
@@ -340,6 +359,25 @@ impl<'de> Visitor<'de> for Whole<'_> {
         }
         Ok(())
     }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+        let at = self.0;
+        let Type::Map(k, v) = at.t else { return Err(A::Error::invalid_type(Unexpected::Map, &self)) };
+        let (ks, n) = (size(k, &at.w.shapes), size(k, &at.w.shapes) + size(v, &at.w.shapes));
+        let mut x = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+        loop {
+            if x.len == x.cap {
+                rt::grow(&mut x, n as i64, x.len + 1);
+            }
+            let p = unsafe { x.ptr.add(x.len as usize * n) };
+            if a.next_key_seed(At { t: k, p, ..at })?.is_none() {
+                at.put(x);
+                at.sorted();
+                return Ok(());
+            }
+            a.next_value_seed(At { t: v, p: unsafe { p.add(ks) }, ..at })?;
+            x.len += 1;
+        }
+    }
     fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<(), A::Error> {
         let at = self.0;
         let Type::Shape(i) = at.t else { return Err(A::Error::custom("not a choice")) };
@@ -347,7 +385,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
         let f = s.form.as_ref().unwrap();
         let (n, v) = a.variant_seed(Key { names: &f.alts, alternative: true, open: false })?;
         let n = n.unwrap();
-        choose(at, *i, n);
+        choose(at, n);
         let alt = &s.choice[n];
         match (alt.tuple, alt.fields.len()) {
             (false, 0) => v.unit_variant(),
@@ -358,13 +396,9 @@ impl<'de> Visitor<'de> for Whole<'_> {
     }
 }
 /// Writes the number of the alternative, and what the fields of the others hold
-fn choose(at: At, i: usize, n: usize) {
+fn choose(at: At, n: usize) {
     unsafe {
         std::ptr::write_bytes(at.p, 0, size(at.t, &at.w.shapes));
-        for k in (1..at.w.shapes[i].fields.len()).filter(|k| !at.w.shapes[i].choice[n].fields.contains(k)) {
-            let f = at.field(i, k);
-            blank(f.t, f.w, f.p);
-        }
     }
     at.put(n as i64);
 }
@@ -428,7 +462,7 @@ impl<'de> Visitor<'de> for Fields<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
         let r = self.range();
         for (n, k) in r.clone().enumerate() {
-            if a.next_element_seed(self.at.field(self.i, k))?.is_none() && !(self.alt.is_none_or(|a| !a.tuple) && self.default(k)) {
+            if a.next_element_seed(self.at.field(self.i, k))?.is_none() && !(self.alt.is_none() && self.at.given.contains_key(&(self.i, k)) && self.default(k)) {
                 struct Want<'a, 'b>(&'a Fields<'b>, usize);
                 impl de::Expected for Want<'_, '_> {
                     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -470,7 +504,7 @@ impl Tagged<'_> {
         let (at, i) = (self.0, self.1);
         // what goes wrong from here on has no place in the file: the parts were held
         let (n, rest) = d.deserialize_any(self)?;
-        choose(at, i, n);
+        choose(at, n);
         let alt = &at.w.shapes[i].choice[n];
         if alt.fields.is_empty() { Ok(()) } else { Holding(rest, PhantomData).deserialize_any(Fields { at, i, alt: Some(alt) }) }
     }
@@ -664,25 +698,24 @@ pub extern "C" fn data(way: i64, t: *const Type, args: *const *const u8, out: *m
     let failed = |held: &Type, why: String| unsafe {
         let n = size(held, &w.shapes);
         std::ptr::write_bytes(out, 0, 8 + n);
-        blank(held, w, out.add(8));
         out.cast::<i64>().write_unaligned(1);
-        out.add(8 + n).cast::<i64>().write_unaligned(word(&why));
+        put_text(&why, out.add(8 + n));
     };
     let done = |held: &Type| unsafe {
         out.cast::<i64>().write_unaligned(0);
-        out.add(8 + size(held, &w.shapes)).cast::<i64>().write_unaligned(word(""));
+        put_text("", out.add(8 + size(held, &w.shapes)));
     };
     if d.reads() {
-        let text = rt::text(unsafe { from.cast::<i64>().read_unaligned() });
+        let text = unsafe { text(from) };
         let at = At { t: held, w, given: &defaults, p: unsafe { out.add(8) } };
-        let r = if d == Data::ReadToml { at.deserialize(toml::Deserializer::new(&text)).map_err(|e| e.to_string()) } else {
-            let mut x = serde_json::Deserializer::from_str(&text);
+        let r = if d == Data::ReadToml { at.deserialize(toml::Deserializer::new(text)).map_err(|e| e.to_string()) } else {
+            let mut x = serde_json::Deserializer::from_str(text);
             at.deserialize(&mut x).and_then(|()| x.end()).map_err(|e| e.to_string())
         };
         return match r { Ok(()) => done(held), Err(e) => failed(held, e) };
     }
     let at = At { t, w, given: &defaults, p: from.cast_mut() };
-    let put = |o: usize, s: &str| unsafe { out.add(o).cast::<i64>().write_unaligned(word(s)) };
+    let put = |o: usize, s: &str| unsafe { put_text(s, out.add(o)) };
     match d {
         Data::WriteToml => match toml::to_string(&at) {
             Ok(s) => { done(&Type::Str); put(8, &s) }

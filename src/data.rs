@@ -1,6 +1,6 @@
 //! Between values and JSON. Used to exchange values with the host program and to show them.
-use crate::rt::{List, World, alloc, size, text, word};
-use crate::tir::{Shape, Small, Type};
+use crate::rt::{self, List, World, alloc, put_text, size, text};
+use crate::tir::{Keyed, Shape, Small, Type};
 use serde_json::Value as J;
 
 /// Turns the value at a place into JSON.
@@ -19,7 +19,13 @@ pub unsafe fn to_json(t: &Type, w: &World, p: *const u8) -> J {
             Type::F64 => J::from(p.cast::<f64>().read_unaligned()),
             Type::V2 => J::Array(vec![f(0), f(1)]),
             Type::V3 => J::Array(vec![f(0), f(1), f(2)]),
-            Type::Str => J::String(text(p.cast::<i64>().read_unaligned())),
+            Type::Str => J::String(text(p).into()),
+            // JSON has only strings as keys
+            Type::Map(k, v) if **k == Type::Str && **v != Type::Unit => {
+                let (x, s) = (p.cast::<List>().read_unaligned(), rt::LIST + size(v, &w.shapes));
+                J::Object((0..x.len as usize).map(|i| (text(x.ptr.add(i * s)).to_string(), to_json(v, w, x.ptr.add(i * s + rt::LIST)))).collect())
+            }
+            Type::Map(..) => to_json(&Type::List(Box::new(t.pair())), w, p),
             Type::List(e) => {
                 let x = p.cast::<List>().read_unaligned();
                 let s = size(e, &w.shapes);
@@ -79,7 +85,15 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                     p.cast::<f32>().add(k).write_unaligned(num(x)?);
                 }
             }
-            Type::Str => p.cast::<i64>().write_unaligned(word(j.as_str().ok_or(format!("{at}: expected a string"))?)),
+            Type::Str => put_text(j.as_str().ok_or(format!("{at}: expected a string"))?, p),
+            Type::Map(..) => {
+                let list = match j {
+                    J::Object(m) => &J::Array(m.iter().map(|(k, v)| J::Array(vec![J::from(k.clone()), v.clone()])).collect()),
+                    j => j,
+                };
+                from_json(&Type::List(Box::new(t.pair())), w, list, p, at)?;
+                rt::keyed(Keyed::Of as i64, t, [p].as_ptr(), p);
+            }
             Type::List(e) => {
                 let a = j.as_array().ok_or(format!("{at}: expected a list"))?;
                 let s = size(e, &w.shapes);
@@ -121,7 +135,6 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                 let a = &s.choice[tag];
                 std::ptr::write_bytes(p, 0, size(t, &w.shapes));
                 p.cast::<i64>().write_unaligned(tag as i64);
-                // a string is a number here, and that of "" is not 0 in every run
                 let mut o = 0;
                 for (k, (_, e)) in s.fields.iter().enumerate() {
                     if a.fields.contains(&k) {
@@ -132,8 +145,6 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                             _ => inside.get(s.short(k)),
                         };
                         from_json(e, w, x.ok_or(format!("{place}: missing"))?, p.add(o), &place)?;
-                    } else if k > 0 {
-                        blank(e, w, p.add(o));
                     }
                     o += size(e, &w.shapes);
                 }
@@ -165,26 +176,6 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
     }
 }
 
-/// Writes what a field of a choice holds while another alternative is chosen. The place is 0 already
-pub(crate) unsafe fn blank(t: &Type, w: &World, p: *mut u8) {
-    unsafe {
-        let all = |v: Vec<&Type>| {
-            let mut o = 0;
-            for e in v {
-                blank(e, w, p.add(o));
-                o += size(e, &w.shapes);
-            }
-        };
-        match t {
-            Type::Str => p.cast::<i64>().write_unaligned(word("")),
-            Type::Tuple(v) => all(v.iter().collect()),
-            Type::Array(e, n) => all(vec![&**e; *n]),
-            Type::Shape(i) => all(w.shapes[*i].fields.iter().map(|f| &f.1).collect()),
-            _ => {}
-        }
-    }
-}
-
 /// Writes a small integer as machine code does: its bits, filled up with zeros
 unsafe fn put_small(s: Small, x: i64, p: *mut u8) {
     let bits = if s == Small::I32 { x as i32 as u32 } else { x as u32 };
@@ -205,6 +196,8 @@ pub fn plain(e: &crate::syntax::Expr, s: &Shape) -> Option<J> {
             _ => return None,
         },
         Kind::None => J::Null,
+        Kind::Call(f, v, _) if f == "map" || f == "set" => plain(v.first()?, s)?,
+        Kind::Tuple(v) => J::Array(v.iter().map(|e| plain(e, s)).collect::<Option<_>>()?),
         Kind::List(v) => J::Array(v.iter().map(|e| plain(e, s)).collect::<Option<_>>()?),
         _ => return None,
     })

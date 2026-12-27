@@ -22,6 +22,7 @@ pub mod slang_out;
 pub mod slow;
 pub mod store;
 pub mod syntax;
+pub mod text;
 pub mod tir;
 
 use syntax::Pos;

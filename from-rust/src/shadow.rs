@@ -67,6 +67,8 @@ fn wrapped(ts: &Types, id: Id, b: &Bytes) -> Option<(usize, usize, String)> {
     if sig.constness.is_some() || sig.unsafety.is_some() {
         return None;
     }
+    // A lifetime of the block around the method cannot be named from inside it
+    let owner = owner.map(|o| src(o).split(' ').map(|w| if w.starts_with('\'') { "'_" } else { w }).collect::<Vec<_>>().join(" "));
     let own = |s: String| output.map_or(s.clone(), |o| s.replace("Self :: Output", &src(o)));
     let mut names = Vec::new();
     let mut outer = Vec::new();
@@ -91,15 +93,15 @@ fn wrapped(ts: &Types, id: Id, b: &Bytes) -> Option<(usize, usize, String)> {
     let inner: String = sig.inputs.iter().map(|a| src(a) + ", ").collect();
     let (outer, name) = (outer.join(", "), &sig.ident);
     let body = b.text(block.brace_token.span.join());
-    let old = match owner {
+    let old = match &owner {
         None => format!("#[allow(warnings)] fn kin_old {g}({inner}) {ret} {w} {body}"),
-        Some(o) => format!("#[allow(warnings)] trait KinOld: Sized {{ fn kin_old {g}({outer}) {ret} {w}; }} #[allow(warnings)] impl KinOld for {} {{ fn kin_old {g}({inner}) {ret} {w} {body} }}", src(o)),
+        Some(o) => format!("#[allow(warnings)] trait KinOld: Sized {{ fn kin_old {g}({outer}) {ret} {w}; }} #[allow(warnings)] impl KinOld for {o} {{ fn kin_old {g}({inner}) {ret} {w} {body} }}"),
     };
     let call = |again: bool| {
         let v: Vec<String> = names.iter().enumerate().map(|(k, n)| if again && lent.contains(&k) { format!("&mut *{n}") } else { n.clone() }).collect();
-        match owner {
+        match &owner {
             None => format!("kin_old({})", v.join(", ")),
-            Some(o) => format!("<{} as KinOld>::kin_old({})", src(o), v.join(", ")),
+            Some(o) => format!("<{o} as KinOld>::kin_old({})", v.join(", ")),
         }
     };
     let each = |f: &str| names.iter().map(|n| format!("::kin_shadow::Val::{f}(&{n})")).collect::<Vec<_>>();
@@ -195,9 +197,25 @@ pub fn write(ts: &Types, p: &Program, root: &Path, to: &Path, skip: &BTreeSet<Id
         }
         put(&to.join(rel), &t);
     }
-    put(&own.join("Cargo.toml"), "[package]\nname = \"kin-shadow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\ntest = false\ndoctest = false\n");
-    put(&own.join("src/lib.rs"), include_str!("../shadow/lib.rs"));
+    // the crates of the program that its errors come from, in the versions that it has
+    let whole = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let (mut needs, mut errors) = (String::new(), String::new());
     let (kin, doors) = doors(ts, p);
+    for (name, error, plain) in [
+        ("anyhow", "impl Val for anyhow::Error { fn to(&self) -> V { V::S(self.to_string()) } }\n", "anyhow = \"1\""),
+        ("serde_json", "said!(serde_json::Error);\n", "serde_json = { version = \"1\", features = [\"float_roundtrip\"] }"),
+        ("toml", "said!(toml::de::Error toml::ser::Error);\n", "toml = \"0.8\""),
+        ("serde", "", "serde = { version = \"1\", features = [\"derive\"] }"),
+    ] {
+        let here = whole.lines().any(|l| l.split(['=', '.']).next().unwrap().trim() == name);
+        if here || kin.contains(&format!("{name}::")) {
+            needs += plain;
+            needs.push('\n');
+            errors += error;
+        }
+    }
+    put(&own.join("Cargo.toml"), &format!("[package]\nname = \"kin-shadow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\ntest = false\ndoctest = false\n\n[dependencies]\n{needs}"));
+    put(&own.join("src/lib.rs"), &include_str!("../shadow/lib.rs").replace("//@errors\n", &errors));
     put(&own.join("src/all_kin.rs"), &kin);
     put(&own.join("src/doors.rs"), &doors);
     on
@@ -239,6 +257,7 @@ fn doors(ts: &Types, p: &Program) -> (String, String) {
                     let (own, by) = match &*a.ty {
                         syn::Type::Reference(r) => match &*r.elem {
                             syn::Type::Slice(s) => (format!("Vec<{}>", src(&s.elem)), if r.mutability.is_some() { "&mut " } else { "&" }),
+                            syn::Type::Path(p) if p.path.is_ident("str") => ("String".into(), if r.mutability.is_some() { "&mut " } else { "&" }),
                             t => (src(t), if r.mutability.is_some() { "&mut " } else { "&" }),
                         },
                         t => (src(t), ""),

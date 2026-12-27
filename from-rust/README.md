@@ -54,11 +54,19 @@ were rewritten by hand.
 The first column counts the loops around the place, so start at the top. How often a function really runs is not known:
 many marks are right and still not worth the work.
 
+## What it writes
+
+Strings, `HashMap` and `BTreeMap` (both become `map`, which is always in the order of its keys), `Result`, `?`, `format!`, `parse`,
+`bail!` and `thiserror` enums. serde's attributes become `as data`: names, `tag`, `default`, `skip_serializing_if`, unknown fields.
+
 ## Limits
 
+- A `HashMap` is gone through in the order of its keys. Where the Rust went through it in the order of its hashes, that answer
+  was never the same twice.
+- Values of types from other crates stay (`serde_json::Value`, `anyhow::Error` with its chain).
 - It reads the source and guesses types on its own, without `rustc`. A type it cannot find is a reason to leave the item.
 - `u64` becomes `int`, which has a sign. Division and remainder are written so that the upper half still comes out right.
-  Comparisons are not.
+  Comparisons are not, and `u64::MAX` becomes the largest `int`.
 - Two things differ although nothing was moved wrongly, because Rust itself leaves them open: which zero `min` and `max`
   give for `0.0` and `-0.0`, and the last digits of `powi`, which the compiler may work out in advance. They show as `differs`.
 - What it writes is as fast as the Rust was, not faster.

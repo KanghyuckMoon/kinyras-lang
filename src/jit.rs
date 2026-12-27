@@ -6,7 +6,7 @@ use crate::rt;
 use crate::slow::{Spot, Watch};
 use crate::syntax::{Op, Pos};
 use crate::tir::Data;
-use crate::tir::{E, Func, Id, K, Math, S, Small, Type};
+use crate::tir::{E, Func, Id, K, Keyed, Math, S, Small, Type};
 use cranelift::codegen::inline::{Inline, InlineCommand};
 use cranelift::codegen::ir::{BlockArg, ExternalName, FuncRef, Function, Inst, Opcode, MemFlagsData, SigRef, StackSlot};
 use cranelift::prelude::{AbiParam, Block, Configurable, FloatCC, FunctionBuilder, FunctionBuilderContext, InstBuilder, IntCC, Signature, StackSlotData, StackSlotKind, TrapCode, Variable, settings, types};
@@ -27,6 +27,9 @@ pub struct Stop {
 pub enum Why {
     Index,
     Slice,
+    /// A string cut in the middle of a character
+    Cut,
+    Key,
     Empty,
     Zero,
     Must(Vec<(String, Type)>, Option<String>),
@@ -141,7 +144,7 @@ fn slots(t: &Type, out: &mut Vec<types::Type>) {
     match t {
         Type::Unit | Type::Never => {}
         Type::Bool => out.push(types::I8),
-        Type::Int | Type::Str => out.push(types::I64),
+        Type::Int => out.push(types::I64),
         Type::Small(Small::U8) => out.push(types::I8),
         Type::Small(Small::U16) => out.push(types::I16),
         Type::Small(_) => out.push(types::I32),
@@ -154,7 +157,7 @@ fn slots(t: &Type, out: &mut Vec<types::Type>) {
             slots(t, out);
         }
         Type::Tuple(v) => v.iter().for_each(|t| slots(t, out)),
-        Type::List(_) | Type::Shape(_) | Type::Array(..) => unreachable!("lists, arrays and shapes live in memory"),
+        Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) => unreachable!("lists, arrays, strings, maps and shapes live in memory"),
     }
 }
 /// Whether a whole number can be below 0
@@ -699,7 +702,7 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
         match &e.k {
             K::Local(i) => !matches!(self.home(*i), Home::Regs(_)),
             K::Field(a, _) | K::Comp(a, _) | K::Unwrap(a, _) | K::CompAt(a, ..) => self.in_mem(a),
-            K::At(..) => true,
+            K::At(..) | K::Key(..) => true,
             K::Call(k, _) => self.made.contains_key(k) && e.place(),
             _ => false,
         }
@@ -760,6 +763,12 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
                     let x = self.b.ins().imul_imm_s(i, s);
                     return (self.b.ins().iadd(d, x), 0);
                 }
+                K::Key(a, k, pos) => {
+                    let q = self.item(a, k);
+                    let (bad, z) = (self.b.ins().icmp_imm_s(IntCC::Equal, q, 0), self.int(0));
+                    self.guard(bad, *pos, Why::Key, z, z);
+                    return (q, self.size(&k.ty));
+                }
                 K::Unwrap(a, pos) => {
                     let (p, o) = self.addr(a);
                     let on = self.b.ins().load(types::I8, FL, p, o);
@@ -774,8 +783,86 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
         }
         let n = self.size(&e.ty);
         let t = self.temp(n);
-        if let K::Slice(..) = e.k { self.view(e, t, 0) } else { self.into(e, t, 0) }
+        match &e.k {
+            K::Slice(..) => self.view(e, t, 0),
+            K::Text(k, v) => self.text(*k, v, t),
+            _ => self.into(e, t, 0),
+        }
         (t, 0)
+    }
+    /// The places of these, one after another
+    fn list(&mut self, v: &[V]) -> V {
+        let list = self.temp(8 * v.len() as i32);
+        for (i, p) in v.iter().enumerate() {
+            self.b.ins().store(FL, *p, list, 8 * i as i32);
+        }
+        list
+    }
+    fn at_all(&mut self, v: &'p [E]) -> V {
+        let v: Vec<V> = v.iter().map(|a| { let (p, o) = self.addr(a); self.plus(p, o) }).collect();
+        self.list(&v)
+    }
+    /// The place of an item of a map, or 0
+    fn item(&mut self, m: &'p E, k: &'p E) -> V {
+        let (q, qo) = self.addr(k);
+        let q = self.plus(q, qo);
+        let (p, o) = self.addr(m);
+        let (t, p) = (self.type_id(&m.ty), self.plus(p, o));
+        self.rt(rt::item as *const u8, &[t, p, q], Some(PTR)).unwrap()
+    }
+    /// Runs a line of `text::OPS`. The answer may be a part of the first argument
+    fn text(&mut self, k: usize, v: &'p [E], to: V) {
+        let (k, v) = (self.int(k as i64), self.at_all(v));
+        self.rt(crate::text::run as *const u8, &[k, v, to], None);
+    }
+    fn keyed(&mut self, k: Keyed, v: &'p [E], ret: &Type, to: Option<V>) -> Vec<V> {
+        match k {
+            Keyed::Has => {
+                let q = self.item(&v[0], &v[1]);
+                return vec![self.b.ins().icmp_imm_s(IntCC::NotEqual, q, 0)];
+            }
+            Keyed::Of | Keyed::Items => {
+                let to = to.expect("a map lives in memory");
+                if k == Keyed::Items {
+                    let (p, o) = self.addr(&v[0]);
+                    self.bytes(to, 0, p, o, rt::LIST as i32);
+                    return Vec::new();
+                }
+                self.into(&v[0], to, 0);
+                let (n, t, list) = (self.int(k as i64), self.type_id(ret), self.list(&[to]));
+                self.rt(rt::keyed as *const u8, &[n, t, list, to], None);
+                return Vec::new();
+            }
+            _ => {}
+        }
+        let n = self.size(ret);
+        let to = to.unwrap_or_else(|| self.temp(n));
+        if k == Keyed::Get {
+            let Type::Opt(t) = ret else { unreachable!() };
+            let q = self.item(&v[0], &v[1]);
+            let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, q, 0);
+            let on = self.b.ins().uextend(types::I32, there);
+            self.b.ins().store(FL, on, to, 0);
+            let (yes, out) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(there, yes, &[], out, &[]);
+            self.at(yes);
+            self.deep(t, q, self.size(&v[1].ty), to, 4);
+            self.b.ins().jump(out, &[]);
+            self.at(out);
+        } else {
+            // the key and the value become parts of the map, so they are made first
+            let mut all: Vec<V> = v[1..].iter().map(|e| {
+                let n = self.size(&e.ty);
+                let t = self.temp(n);
+                if e.ty == Type::Unit { self.run(e) } else { self.into(e, t, 0) }
+                t
+            }).collect();
+            let (p, o) = self.addr(&v[0]);
+            all.insert(0, self.plus(p, o));
+            let (n, t, list) = (self.int(k as i64), self.type_id(&v[0].ty), self.list(&all));
+            self.rt(rt::keyed as *const u8, &[n, t, list, to], None);
+        }
+        if ret.flat() { self.load(ret, to, 0) } else { Vec::new() }
     }
     fn made(&mut self, k: usize) -> V {
         let v = self.made[&k];
@@ -1025,7 +1112,6 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
     /// Refers to a slice of a list without copying it
     fn view(&mut self, e: &'p E, to: V, at: i32) {
         let K::Slice(a, i, j, pos) = &e.k else { unreachable!() };
-        let Type::List(t) = &e.ty else { unreachable!() };
         let (p, o) = self.addr(a);
         let (d, n) = if let Type::Array(_, n) = a.ty { (self.plus(p, o), self.int(n as i64)) } else { (self.b.ins().load(PTR, FL, p, o), self.b.ins().load(types::I64, FL, p, o + 8)) };
         let i = match i { Some(i) => self.val(i)[0], None => self.int(0) };
@@ -1034,7 +1120,13 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
         self.guard(bad, *pos, Why::Slice, j, n);
         let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, i, j);
         self.guard(bad, *pos, Why::Slice, i, j);
-        let s = i64::from(self.size(t));
+        let s = match &e.ty { Type::List(t) => i64::from(self.size(t)), _ => 1 };
+        if e.ty == Type::Str {
+            let p = self.plus(p, o);
+            let fits = self.rt(rt::cuts as *const u8, &[p, i, j], Some(types::I64)).unwrap();
+            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, fits, 0);
+            self.guard(bad, *pos, Why::Cut, i, j);
+        }
         let x = self.b.ins().imul_imm_s(i, s);
         let d = self.b.ins().iadd(d, x);
         let n = self.b.ins().isub(j, i);
@@ -1078,6 +1170,32 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
                 let t = self.temp(rt::LIST as i32);
                 self.view(e, t, 0);
                 self.deep(&e.ty, t, 0, to, o);
+            }
+            K::S(x) => {
+                // the text stays as long as the machine code. It has no room of its own, so nothing is ever written into it
+                let p = self.int(Box::leak(x.clone().into_boxed_str()).as_ptr() as i64);
+                let (n, z) = (self.int(x.len() as i64), self.int(0));
+                for (k, v) in [p, n, z].into_iter().enumerate() {
+                    self.b.ins().store(FL, v, to, o + 8 * k as i32);
+                }
+            }
+            K::Text(k, v) if crate::text::OPS[*k].part => {
+                let t = self.temp(rt::LIST as i32);
+                self.text(*k, v, t);
+                self.deep(&e.ty, t, 0, to, o);
+            }
+            K::Text(k, v) => {
+                let to = self.plus(to, o);
+                self.text(*k, v, to);
+            }
+            K::Format(s, v) => {
+                let f: *const crate::text::Format = Box::leak(Box::new(crate::text::Format::new(s, v.iter().map(|e| e.ty.clone()).collect())));
+                let (f, v, to) = (self.int(f as i64), self.at_all(v), self.plus(to, o));
+                self.rt(crate::text::format as *const u8, &[f, v, to], None);
+            }
+            K::Map(k, v) => {
+                let to = self.plus(to, o);
+                self.keyed(*k, v, &e.ty, Some(to));
             }
             K::Shape(v, _) | K::Tuple(v) => {
                 for (k, x) in v.iter().enumerate() {
@@ -1269,10 +1387,6 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
                 vec![self.b.ins().iconst(t, if t == types::I64 { *x } else { *x & ((1 << t.bits()) - 1) })]
             }
             K::B(x) => vec![self.b.ins().iconst(types::I8, i64::from(*x))],
-            K::S(x) => {
-                let i = rt::word(x);
-                vec![self.int(i)]
-            }
             K::Local(i) => {
                 let Home::Regs(r) = self.home(*i) else { unreachable!() };
                 r.iter().map(|r| self.b.use_var(*r)).collect()
@@ -1313,11 +1427,13 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
             }
             K::Math(m, v) => vec![self.math(*m, v)],
             K::Call(k, v) => self.call(*k, v, None),
-            K::Data(d, v) => {
-                let t = self.temp(rt::LIST as i32);
-                self.data(*d, &e.ty, v, t);
+            K::Text(k, v) => {
+                let n = self.size(&e.ty);
+                let t = self.temp(n);
+                self.text(*k, v, t);
                 self.load(&e.ty, t, 0)
             }
+            K::Map(k, v) => self.keyed(*k, v, &e.ty, None),
             K::Tuple(v) | K::Vec(v) => v.iter().flat_map(|e| self.val(e)).collect(),
             K::None => self.zeros(&e.ty),
             K::Some(a) => {
@@ -1406,8 +1522,7 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
                 Vec::new()
             }
             K::Append(a, x) => {
-                let Type::List(t) = &a.ty else { unreachable!() };
-                let s = self.size(t);
+                let s = match &a.ty { Type::List(t) => self.size(t), _ => 1 };
                 let (q, qo) = self.addr(x);
                 let from = self.b.ins().load(PTR, FL, q, qo);
                 let m = self.b.ins().load(types::I64, FL, q, qo + 8);
@@ -1464,7 +1579,7 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
                 let p = self.plus(p, o);
                 vec![self.rt(rt::rand as *const u8, &[p], Some(types::F32)).unwrap()]
             }
-            K::Mut(_) | K::At(..) | K::Shape(..) | K::List(_) | K::Fill(..) | K::Slice(..) => unreachable!("a value that lives in memory: {:?}", e.ty),
+            K::Mut(_) | K::At(..) | K::Key(..) | K::Shape(..) | K::List(_) | K::Fill(..) | K::Slice(..) | K::S(_) | K::Data(..) | K::Format(..) => unreachable!("a value that lives in memory: {:?}", e.ty),
         }
     }
     fn room(&mut self, p: V, o: i32, stride: i32, need: V) {
@@ -1528,6 +1643,13 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
             self.at(out);
             return self.b.block_params(out).to_vec();
         }
+        if a.ty == Type::Str && !matches!(op, Op::Eq | Op::Ne) {
+            let ((p, o), (q, qo)) = (self.addr(a), self.addr(b));
+            let (p, q) = (self.plus(p, o), self.plus(q, qo));
+            let r = self.rt(rt::text_order as *const u8, &[p, q], Some(types::I64)).unwrap();
+            let c = match op { Op::Lt => IntCC::SignedLessThan, Op::Le => IntCC::SignedLessThanOrEqual, Op::Gt => IntCC::SignedGreaterThan, _ => IntCC::SignedGreaterThanOrEqual };
+            return vec![self.b.ins().icmp_imm_s(c, r, 0)];
+        }
         if !a.ty.flat() {
             let ((p, o), (q, qo)) = (self.addr(a), self.addr(b));
             let (t, p, q) = (self.type_id(&a.ty), self.plus(p, o), self.plus(q, qo));
@@ -1539,11 +1661,6 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
         if matches!(op, Op::Eq | Op::Ne) {
             let s = self.same(&a.ty, &x, &y);
             return vec![if op == Op::Ne { self.b.ins().bxor_imm_s(s, 1) } else { s }];
-        }
-        if a.ty == Type::Str {
-            let r = self.rt(rt::word_order as *const u8, &[x[0], y[0]], Some(types::I64)).unwrap();
-            let c = match op { Op::Lt => IntCC::SignedLessThan, Op::Le => IntCC::SignedLessThanOrEqual, Op::Gt => IntCC::SignedGreaterThan, _ => IntCC::SignedGreaterThanOrEqual };
-            return vec![self.b.ins().icmp_imm_s(c, r, 0)];
         }
         if matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
             return vec![if int {

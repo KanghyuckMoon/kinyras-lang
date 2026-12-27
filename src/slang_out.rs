@@ -177,7 +177,7 @@ impl Out<'_> {
             Type::Opt(t) => format!("Kin_opt<{}>", self.ty(t)),
             Type::Tuple(v) if (2..=4).contains(&v.len()) => format!("Kin_{}<{}>", v.len(), v.iter().map(|t| self.ty(t)).collect::<Vec<_>>().join(", ")),
             Type::Shape(i) => format!("{}{}", self.prefix, self.p.shapes[*i].name),
-            Type::Small(_) | Type::F64 | Type::Str | Type::List(_) | Type::Tuple(_) => {
+            Type::Small(_) | Type::F64 | Type::Str | Type::Map(..) | Type::List(_) | Type::Tuple(_) => {
                 let t = t.say(&self.p.shapes);
                 self.no(format!("it has a `{t}`"))
             }
@@ -630,7 +630,7 @@ impl Out<'_> {
                 self.into(Some(&n), e);
                 n
             }
-            K::S(_) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
+            K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
             K::Rng(..) | K::Rand(_) => self.no("it uses `rng`; hand the random numbers in"),
         }
     }

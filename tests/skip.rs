@@ -292,3 +292,41 @@ check scored { must score(sides()) == 24; }
     let (r, bad) = go(&base.replace("Side::Right(i)", "Side::Right(i + 1)"), &s, 1, &[]);
     assert!(r.contains(&"score".to_string()) && bad.len() == 1, "{r:?} {bad:?}");
 }
+
+#[test]
+fn strings_and_maps_are_remembered() {
+    let _g = alone();
+    let s: Arc<Store> = Store::memory().into();
+    let base = "
+value Book { name: str, by: map<str, [int]>, }
+value names(n: int) -> [str] { [for i in 0..n { format!(\"n{}\", i % 3) }] }
+value counted(v: [str]) -> map<str, int> { var m: map<str, int> = map(); for x in v { or_insert(&mut m, x, 0); m[x] += 1; } m }
+value book(v: [str]) -> Book { var b = Book { name: \"a\" + v[0], by: map() }; for (i, x) in enumerate(v) { or_insert(&mut b.by, x, []); push(&mut b.by[x], i); } b }
+value one(b: Book, k: str) -> int { len(b.by[k]) + len(b.name) }
+value read(s: str) -> int! { let n: int = parse(s)?; Ok(n) }
+value add(m: &mut map<str, int>, s: &mut str) { for i in 0..3 { m[format!(\"{s}{i}\")] = len(m); } s += \"!\"; }
+check counts { must counted(names(7))[\"n0\"] == 3; }
+check books { must one(book(names(7)), \"n1\") == 5; }
+check reads { must read(\"12\") == Ok(12) && read(\"x\").is_err(); }
+check lends { var m = counted([]); var s = \"k\"; add(&mut m, &mut s); add(&mut m, &mut s); must len(m) == 6 && m[\"k!2\"] == 5 && s == \"k!!\"; }
+";
+    let r = ran(base, &s);
+    assert!(["add", "book", "counted", "names", "lends"].iter().all(|n| r.contains(&n.to_string())), "{r:?}");
+    assert_eq!(ran(base, &s), none());
+    assert_eq!(ran(&base.replace("\"n{}\", i % 3", "\"{}{}\", \"n\", i % 3"), &s), ["names"]);
+    // a value that changes what it was lent comes back from the store with the same changes
+    assert_eq!(ran(&base.replace("s == \"k!!\"; }", "s == \"k!!\" && len(m) == 6; }"), &s), ["lends"]);
+    // what is not read of the book may change
+    let r = ran(&base.replace("push(&mut b.by[x], i)", "push(&mut b.by[x], i * 2)"), &s);
+    assert!(r.contains(&"book".to_string()) && !r.contains(&"counted".to_string()), "{r:?}");
+    let (r, bad) = go(&base.replace("i % 3", "i % 2"), &s, 1, &[]);
+    assert!(r.contains(&"book".to_string()) && bad.len() == 2, "{r:?} {bad:?}");
+}
+
+#[test]
+fn a_missing_key_and_a_cut_letter_are_told() {
+    let _g = alone();
+    let s: Arc<Store> = Store::memory().into();
+    let (_, bad) = go("value f(k: str) -> int { let m = map([(\"a\", 1)]); m[k] }\nvalue g(n: int) -> str { \"é\"[..n] }\ncheck a { must f(\"a\") == 1; must f(\"b\") == 1; }\ncheck b { must g(2) == \"é\"; must g(1) == \"\"; }\ncheck c { must g(3) == \"\"; }", &s, 1, &[]);
+    assert!(bad.len() == 3 && bad[0].contains("no such key") && bad[1].contains("0..1 cuts") && bad[2].contains("do not fit"), "{bad:?}");
+}

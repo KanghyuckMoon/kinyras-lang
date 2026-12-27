@@ -20,6 +20,8 @@ pub enum Type {
     Shape(usize),
     /// `[T; n]`: lies in one piece where it is held, without memory of its own
     Array(Box<Type>, usize),
+    /// `map<K, V>`, always in the order of its keys. `set<K>` is one whose values are nothing
+    Map(Box<Type>, Box<Type>),
 }
 
 /// Integers of fewer bits than `int`. Registers hold them in their own width; in memory each takes 4 bytes, filled up with zeros
@@ -110,9 +112,9 @@ impl Shape {
     pub fn short(&self, k: usize) -> &str {
         self.fields[k].0.rsplit('.').next().unwrap()
     }
-    /// `T!`: the answer or why there is none
+    /// `T!` or `Result<T, E>`: the answer or why there is none
     pub fn tried(&self) -> bool {
-        self.name.ends_with('!')
+        self.name.ends_with('!') || self.name.starts_with("Result<")
     }
     pub fn opaque(&self) -> bool {
         self.fields.len() == 1 && self.fields[0].0 == "outside" && self.fields[0].1 == Type::Int
@@ -248,6 +250,31 @@ pub enum K {
     Rand(Box<E>),
     /// The value or the text, then the defaults that `serial::given` lists
     Data(Data, Vec<E>),
+    /// What strings can do, by the number of a line in `text::OPS`
+    Text(usize, Vec<E>),
+    /// `format!`: the text with `{}` in Rust's words, and what goes there
+    Format(String, Vec<E>),
+    /// `m[k]` of a map. A place
+    Key(Box<E>, Box<E>, Pos),
+    Map(Keyed, Vec<E>),
+}
+
+/// What is done with a map or a set
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Keyed {
+    /// Made from a list of `(key, value)`, or of keys. Of two with the same key the later one stays
+    Of,
+    /// The value, if the key is there
+    Get,
+    Has,
+    /// Puts a value. Says whether the key is new. This and the two below change the first
+    Insert,
+    /// Puts a value unless the key is there
+    OrInsert,
+    /// The value, or for a set whether it was there
+    Remove,
+    /// The list of `(key, value)`, or of keys, in order. Only a loop makes it, and exported Rust only refers to them
+    Items,
 }
 
 /// Between values and the text of a file
@@ -315,16 +342,16 @@ impl Type {
     /// Types that can be spread over registers
     pub fn flat(&self) -> bool {
         match self {
-            Type::List(_) | Type::Shape(_) | Type::Array(..) => false,
+            Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) => false,
             Type::Opt(t) => t.flat(),
             Type::Tuple(v) => v.iter().all(Type::flat),
             _ => true,
         }
     }
-    /// Types with no list inside, for which copying the bytes is enough
+    /// Types with no list, string or map inside, for which copying the bytes is enough
     pub fn plain(&self, shapes: &[Shape]) -> bool {
         match self {
-            Type::List(_) => false,
+            Type::List(_) | Type::Str | Type::Map(..) => false,
             Type::Shape(i) => shapes[*i].fields.iter().all(|f| f.1.plain(shapes)),
             Type::Opt(t) | Type::Array(t, _) => t.plain(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.plain(shapes)),
@@ -336,13 +363,15 @@ impl Type {
         match self {
             Type::List(t) | Type::Opt(t) | Type::Array(t, _) => t.outside(shapes, deep),
             Type::Tuple(v) => v.iter().any(|t| t.outside(shapes, deep)),
+            Type::Map(k, v) => k.outside(shapes, deep) || v.outside(shapes, deep),
             Type::Shape(i) => shapes[*i].opaque() || deep < 16 && shapes[*i].fields.iter().any(|f| f.1.outside(shapes, deep + 1)),
             _ => false,
         }
     }
     pub fn say(&self, shapes: &[Shape]) -> String {
         match self {
-            Type::Unit | Type::Never => "nothing".into(),
+            Type::Unit => "()".into(),
+            Type::Never => "nothing".into(),
             Type::Bool => "bool".into(),
             Type::Int => "int".into(),
             Type::Small(s) => s.name().into(),
@@ -355,7 +384,24 @@ impl Type {
             Type::Array(t, n) => format!("[{}; {n}]", t.say(shapes)),
             Type::Opt(t) => format!("{}?", t.say(shapes)),
             Type::Tuple(v) => format!("({})", v.iter().map(|t| t.say(shapes)).collect::<Vec<_>>().join(", ")),
+            Type::Map(k, v) if **v == Type::Unit => format!("set<{}>", k.say(shapes)),
+            Type::Map(k, v) => format!("map<{}, {}>", k.say(shapes), v.say(shapes)),
             Type::Shape(i) => shapes[*i].name.clone(),
+        }
+    }
+    /// What a map gives one by one: `(key, value)`, or the key of a set
+    pub fn pair(&self) -> Type {
+        let Type::Map(k, v) = self else { unreachable!("not a map: {self:?}") };
+        if **v == Type::Unit { (**k).clone() } else { Type::Tuple(vec![(**k).clone(), (**v).clone()]) }
+    }
+    /// Whether it can be a key: it has an order, and equal ones are the same
+    pub fn keyed(&self, shapes: &[Shape]) -> bool {
+        match self {
+            Type::Bool | Type::Int | Type::Small(_) | Type::Str => true,
+            Type::Opt(t) | Type::Array(t, _) => t.keyed(shapes),
+            Type::Tuple(v) => v.iter().all(|t| t.keyed(shapes)),
+            Type::Shape(i) => !shapes[*i].opaque() && shapes[*i].fields.iter().all(|f| f.1.keyed(shapes)),
+            _ => false,
         }
     }
     /// A whole number of any width
@@ -395,14 +441,22 @@ impl E {
             K::Local(_) => true,
             // a value without parameters is computed once and everyone reads the same place
             K::Call(_, v) => v.is_empty() && e_reads(&self.ty),
-            K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) => e.place(),
+            K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) | K::Key(e, ..) => e.place(),
             _ => false,
+        }
+    }
+    /// The place that this expression itself changes
+    pub fn changed(&self) -> Option<&E> {
+        match &self.k {
+            K::Mut(a) | K::Push(a, _) | K::Append(a, _) | K::Truncate(a, _) | K::Reverse(a) | K::SortBy(a, _) | K::Rand(a) => Some(if let K::Mut(b) = &a.k { b } else { a }),
+            K::Map(Keyed::Insert | Keyed::OrInsert | Keyed::Remove, v) => v.first(),
+            _ => None,
         }
     }
     pub fn root(&self) -> Option<Id> {
         match &self.k {
             K::Local(i) => Some(*i),
-            K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) => e.root(),
+            K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) | K::Key(e, ..) => e.root(),
             _ => None,
         }
     }

@@ -1,0 +1,84 @@
+// strings: making, cutting, reading and looking into them
+value Tone { Soft, Loud(int), Named { who: str, by: f32 }, }
+value Card { name: str, at: v3, tags: [str], tone: Tone, best: int?, pair: (int, str), }
+
+value title(name: str, n: int) -> str { format!("{name}: {n:>4} of {0:.2} {{ok}}", f32(n) * 0.5) }
+value words(line: str) -> [str] { [for w in split(line, ",") { w.trim().to_string() }] }
+value backward(s: str) -> str { var out = ""; for c in chars(s) { out = c + out; } out }
+value count_of(s: str, c: str) -> int { count(for x in chars(s) { x == c }) }
+value snake(s: str) -> str {
+    var out = "";
+    for c in s.chars() {
+        if is_uppercase(c) { if !out.is_empty() { out.push('_'); } out.push_str(&c.to_lowercase()); } else { out.push(c); }
+    }
+    out
+}
+value digits(s: str) -> int { var n = 0; for b in bytes(s) { if b >= b'0' && b <= b'9' { n = n * 10 + int(b - b'0'); } } n }
+value extend(s: &mut str, by: str) { s += by; s += "."; }
+value card(name: str) -> Card { Card { name, at: [1.0, -0.5, 1e-7], tags: ["a", "b\""], tone: Tone::Named { who: "x", by: 2.0 }, best: Some(3), pair: (1, "p") } }
+
+check made_with_format {
+    must title("cut", 7) == "cut:    7 of 3.50 {ok}";
+    let w = 6; let x = 3.14159; let s = "ab";
+    must format!("[{x:w$.2}] [{s:<5}] [{s:^6}] [{s:>4}] [{s:*^5}] [{x:+08.3}]") == "[  3.14] [ab   ] [  ab  ] [  ab] [*ab**] [+003.142]";
+    must format!("{:x} {:#X} {:08b} {:#010x} {:o}", 255, 255, 5, 255, 8) == "ff 0xFF 00000101 0x000000ff 10";
+    must format!("{} {} {} {}", 1.0, 1e-7, true, u8(200)) == "1 0.0000001 true 200";
+    must format!("{:?} {:?} {:?}", 1.0, "a\n\"", [1, 2]) == "1.0 \"a\\n\\\"\" [1, 2]";
+    must format!("{0} {1} {0}", 1, "b") == "1 b 1";
+    must format!("{:.1$} {2:e}", 2.0, 3, 1500.0) == "2.000 1.5e3";
+    must format!("{:?}", card("n")) == "Card { name: \"n\", at: [1.0, -0.5, 1e-7], tags: [\"a\", \"b\\\"\"], tone: Named { who: \"x\", by: 2.0 }, best: Some(3), pair: (1, \"p\") }";
+    must format!("{:?} {:?}", Tone::Soft, [Some(Tone::Loud(-1)), None]) == "Soft [Some(Loud(-1)), None]";
+    must format!("{:.2?}", [0.125, 1.0]) == "[0.12, 1.00]";
+    must format!("{:#?}", (1, "a")) == "(\n    1,\n    \"a\",\n)";
+    must 12.to_string() == "12" && to_string(2.5) == "2.5" && to_string(true) == "true";
+    must "a" + "b" + to_string(1) == "ab1";
+}
+check cut_and_joined {
+    must words(" a, b ,c") == ["a", "b", "c"] && len(words("")) == 1;
+    must backward("héllo") == "olléh" && count_of("banana", 'a') == 3;
+    must snake("ReadAllOf") == "read_all_of";
+    must digits("a12b3") == 123;
+    let s = "key = value = 3";
+    let Some((k, v)) = split_once(s, " = ") else { must false; return; };
+    must k == "key" && v == "value = 3";
+    must rsplit_once(s, " = ") == Some(("key = value", "3")) && split_once(s, "#").is_none();
+    must strip_prefix(s, "key") == Some(" = value = 3") && strip_suffix(s, "4").is_none();
+    must find(s, "=") == Some(4) && rfind(s, "=") == Some(12) && find(s, "zz") == None;
+    must s[6..11] == "value" && s[..3] == "key" && s[14..] == "3" && len(s[3..3]) == 0;
+    must starts_with(s, "key") && ends_with(s, "3") && contains(s, "value") && !s.contains("w");
+    must replace("a-b-c", "-", "::") == "a::b::c" && repeat("ab", 3) == "ababab" && repeat("ab", -1) == "";
+    must join(["x", "y", "z"], ", ") == "x, y, z" && ["p", "q"].join("") == "pq";
+    must lines("a\nb\r\n\nc") == ["a", "b", "", "c"] && split_whitespace("  a  b\tc ") == ["a", "b", "c"];
+    must trim_start("  a ") == "a " && trim_end("  a ") == "  a" && trim("\n\t ") == "";
+    must to_uppercase("straße") == "STRASSE" && to_ascii_uppercase("aé") == "Aé";
+    must len("é") == 2 && len(chars("é")) == 1 && bytes("é") == [195, 169];
+    must r"a\n" == "a\\n" && r#"say "hi""# == "say \"hi\"";
+}
+check changed_in_place {
+    var a = "ab"; let b = a;
+    a += "c"; push(&mut a, 'd'); extend(&mut a, "ef");
+    must a == "abcdef." && b == "ab";
+    let whole = a; a += whole; a += a[..2];
+    must a == "abcdef.abcdef.ab" && whole == "abcdef.";
+    a.clear();
+    must a.is_empty() && len(whole) == 7;
+    var rows = ["x", "y"]; rows[1] += "z"; rows[0] = rows[1] + "!";
+    must rows == ["yz!", "yz"];
+    var c = card("n"); c.name += "ew"; c.tags[0].push('1');
+    must c.name == "new" && c.tags[0] == "a1" && card("n").name == "n";
+}
+check read_and_ordered {
+    let n: int! = parse("42"); must n == Ok(42);
+    let bad: int! = parse("4x"); must bad == Err("invalid digit found in string");
+    let x: f32! = parse("1.5"); must x == Ok(1.5);
+    let y: f64! = "0.1".parse(); must y == Ok(0.1);
+    let u: u8! = parse("300"); must u == Err("number too large to fit in target type");
+    let f: bool! = parse("yes"); must f.is_err();
+    must "a" < "b" && "B" < "a" && "ab" > "a" && "" < "a" && "é" > "z" && "b" >= "b";
+    var v = ["pear", "apple", "fig", "apple"];
+    sort(&mut v);
+    must v == ["apple", "apple", "fig", "pear"];
+    must code("A") == 65 && char(233) == "é" && is_alphanumeric("a1é") && !is_ascii_alphanumeric("é") && !is_ascii_digit("");
+    must from_utf8([104, 105]) == Ok("hi") && from_utf8([255]).is_err();
+    must match "two" { "one" => 1, "two" | "zwei" => 2, _ => 0 } == 2;
+}

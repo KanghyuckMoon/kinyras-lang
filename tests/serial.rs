@@ -22,7 +22,7 @@ fn the_exported_file_is_up_to_date() {
 
 const SCENE: &str = "type = \"room\"\nseed = 9\ngain = 1e-3\nsize = [1, \"m\"]\ngrid = [[1, 2], [3, 255]]\n\n[best]\nname = \"c\"\nnote = \"é\\n\"\n\n[[lamp]]\nname = \"b\"\npower = 0.1\nat = [0, 1.5, -2.0]\n\n[[lamp]]\nname = \"a\"\ntags = [\"x\", \"y\"]\n";
 const RUN: &str = "[[steps]]\nkind = \"wait\"\n\n[[steps]]\nkind = \"move\"\nby = [1, 0.5]\nmode = { level = 0.1 }\n\n[[steps]]\nby = [1, 0.5]\nname = \"n\"\nkind = \"move\"\nmode = \"soft_light\"\n";
-const KINDS: &str = "small = [0, 255]\nwide = [-1, 4294967295, 65535]\nfar = -9223372036854775808\nreal = 1.7976931348623157e308\nnear = 16777217\nyes = false\nmore = [[\"a\", 1.0]]\nnest = [[1], []]\nm = [1.0, 2.0, 3.0]\nunit = { crate = { s = 1.0 } }\n";
+const KINDS: &str = "small = [0, 255]\nwide = [-1, 4294967295, 65535]\nfar = -9223372036854775808\nreal = 1.7976931348623157e308\nnear = 16777217\nyes = false\nmore = [[\"a\", 1.0]]\nnest = [[1], []]\nm = [1.0, 2.0, 3.0]\nunit = { crate = { s = 1.0 } }\nseen = [\"b\", \"a\"]\n\n[by]\nz = [1]\na = []\n\n[ids]\n7 = \"off\"\n-1 = { level = 1.0 }\n";
 const TEXTS: [&str; 8] = [
     SCENE,
     RUN,
@@ -79,9 +79,8 @@ fn both_say_the_same_about_changed_files() {
         let texts = changed(text, 6000);
         let t = l.program.funcs[k].ret.clone();
         let J::Array(here) = l.call(k, vec![kind.into(), texts.clone().into()], move |p| unsafe { data::to_json(&t, rt::world(), p) }).unwrap() else { panic!() };
-        let words: Vec<_> = texts.iter().map(|x| out::kin_word(x)).collect();
-        for ((text, here), there) in texts.iter().zip(&here).zip(out::told_all(kind as i64, &words)) {
-            good += out::told(kind as i64, out::kin_word(text)).is_ok() as usize;
+        for ((text, here), there) in texts.iter().zip(&here).zip(out::told_all(kind as i64, &texts)) {
+            good += out::told(kind as i64, text).is_ok() as usize;
             if here.as_str() != Some(&there[..]) {
                 bad.push(format!("{kind}\n{text}\nhere:  {here}\nthere: {:?}", &there[..]));
             }

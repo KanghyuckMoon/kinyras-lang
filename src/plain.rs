@@ -47,7 +47,10 @@ pub fn tidy(text: &str) -> String {
     let program = file.items.split_off(at + 1);
     file.items.pop();
     // what is written for the shapes of the program goes with the helpers
-    let (program, more): (Vec<Item>, Vec<Item>) = program.into_iter().partition(|i| !matches!(i, Item::Impl(_) | Item::Macro(_)));
+    let (program, more): (Vec<Item>, Vec<Item>) = program.into_iter().partition(|i| match i {
+        Item::Fn(f) => !f.sig.ident.to_string().starts_with("kin_"),
+        i => !matches!(i, Item::Impl(_) | Item::Macro(_)),
+    });
     file.items.extend(more);
     let (uses, helpers): (Vec<Item>, Vec<Item>) = file.items.into_iter().partition(|i| matches!(i, Item::Use(_)));
     // helpers that the program needs, and those that these need
@@ -128,6 +131,11 @@ struct Open<'a> {
     notes: &'a mut Vec<String>,
 }
 impl VisitMut for Open<'_> {
+    fn visit_block_mut(&mut self, b: &mut Block) {
+        // a name alone, where what an arm gave is not wanted
+        b.stmts.retain(|s| !matches!(s, Stmt::Expr(Expr::Path(_), Some(_))));
+        visit_mut::visit_block_mut(self, b);
+    }
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         if let Expr::Macro(m) = e {
             if let Some(x) = self.open(&m.mac) { *e = x; }
@@ -155,15 +163,21 @@ impl Open<'_> {
             }
             return Some(plain_call("kin_assert", v));
         }
+        if let Some(n) = CALLS.iter().find(|n| m.path.is_ident(n)) {
+            return Some(plain_call(&format!("kin_{n}"), m.parse_body_with(Args::parse_terminated).ok()?));
+        }
         if !m.path.is_ident("vec") { return None; }
         if let Ok(v) = m.parse_body_with(Args::parse_terminated) { return Some(plain_call("kin_vec", v)); }
         let (a, n) = m.parse_body_with(|p: syn::parse::ParseStream| { let a: Expr = p.parse()?; p.parse::<Token![;]>()?; Ok((a, p.parse::<Expr>()?)) }).ok()?;
         Some(plain_call("kin_fill", [a, n].into_iter().collect()))
     }
 }
+/// Macros whose arguments are plain values
+const CALLS: [&str; 3] = ["format", "panic", "assert_eq"];
 /// Writes the calls that `Open` made as macros again
 fn close(text: &str) -> String {
     let mut s = text.replace("kin_assert(", "assert!(");
+    for n in CALLS { s = s.replace(&format!("kin_{n}("), &format!("{n}!(")); }
     for (call, fill) in [("kin_vec(", false), ("kin_fill(", true)] {
         while let Some(at) = s.find(call) {
             let (mut deep, mut comma, mut end) = (0, 0, 0);
@@ -775,7 +789,7 @@ impl Visit<'_> for Changed {
             Expr::Assign(a) => self.root(&a.left),
             Expr::Binary(b) if binds(e) == 1 => self.root(&b.left),
             Expr::Reference(r) if r.mutability.is_some() => self.root(&r.expr),
-            Expr::MethodCall(m) if ["push", "extend", "truncate", "reverse", "as_mut"].contains(&m.method.to_string().as_str()) => self.root(&m.receiver),
+            Expr::MethodCall(m) if ["push", "push_str", "extend", "truncate", "reverse", "as_mut", "get_mut", "insert", "remove", "entry", "iter_mut"].contains(&m.method.to_string().as_str()) => self.root(&m.receiver),
             _ => {}
         }
         syn::visit::visit_expr(self, e);

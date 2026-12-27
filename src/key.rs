@@ -62,7 +62,7 @@ pub fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
     match &e.k {
         K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) | K::None | K::Block(..) => {}
         K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) => f(a),
-        K::CompAt(a, b, _) | K::At(a, b, _) | K::Bin(_, a, b, _) | K::Fill(a, b) | K::Push(a, b) | K::Append(a, b) | K::Truncate(a, b) | K::SortBy(a, b) | K::Rng(a, b) => {
+        K::CompAt(a, b, _) | K::At(a, b, _) | K::Key(a, b, _) | K::Bin(_, a, b, _) | K::Fill(a, b) | K::Push(a, b) | K::Append(a, b) | K::Truncate(a, b) | K::SortBy(a, b) | K::Rng(a, b) => {
             f(a);
             f(b);
         }
@@ -70,7 +70,7 @@ pub fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
             f(a);
             i.iter().chain(j).for_each(|e| f(e));
         }
-        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) | K::Data(_, v) => v.iter().for_each(f),
+        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) | K::Data(_, v) | K::Text(_, v) | K::Format(_, v) | K::Map(_, v) => v.iter().for_each(f),
         K::If(a, b, c) => {
             f(a);
             f(b);
@@ -347,6 +347,15 @@ impl W<'_> {
             K::Copy(a) => self.many(35, &[a], k),
             K::Rng(a, b) => self.many(36, &[a, b], k),
             K::Rand(a) => self.many(37, &[a], k),
+            // by name: the numbers change when a new one is added
+            K::Text(n, v) => { self.o.extend(crate::text::OPS[*n].name.as_bytes()); self.each(39, v, k); }
+            K::Format(s, v) => {
+                self.o.extend(s.as_bytes());
+                self.each(40, v, k);
+                v.iter().for_each(|a| ty(&a.ty, &self.f.full, &mut self.o));
+            }
+            K::Key(a, b, _) => self.many(41, &[a, b], k),
+            K::Map(m, v) => { self.o.push(*m as u8); self.each(42, v, k); }
             K::Data(d, v) => {
                 self.o.push(*d as u8);
                 self.each(38, v, k);
@@ -393,6 +402,7 @@ fn ty(t: &Type, shapes: &[u128], o: &mut Vec<u8>) {
         Type::List(t) => { o.push(b'['); ty(t, shapes, o); }
         Type::Array(t, n) => { o.push(b'a'); o.extend((*n as u64).to_le_bytes()); ty(t, shapes, o); }
         Type::Opt(t) => { o.push(b'?'); ty(t, shapes, o); }
+        Type::Map(k, v) => { o.push(b'm'); ty(k, shapes, o); ty(v, shapes, o); }
         Type::Tuple(v) => { o.push(b'('); v.iter().for_each(|t| ty(t, shapes, o)); o.push(b')'); }
         Type::Shape(i) => { o.push(b'{'); o.extend(shapes[*i].to_le_bytes()); }
     }

@@ -16,6 +16,8 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     /// `[T; n]`
     Array(Box<Ty>, i64),
+    /// `map<K, V>`, or `set<K>`
+    Map(Box<Ty>, Option<Box<Ty>>),
 }
 
 impl std::fmt::Display for Ty {
@@ -26,6 +28,8 @@ impl std::fmt::Display for Ty {
             Ty::Opt(t) => write!(f, "{t}?"),
             Ty::Tuple(v) => write!(f, "({})", v.iter().map(Ty::to_string).collect::<Vec<_>>().join(", ")),
             Ty::Array(t, n) => write!(f, "[{t}; {n}]"),
+            Ty::Map(k, Some(v)) => write!(f, "map<{k}, {v}>"),
+            Ty::Map(k, None) => write!(f, "set<{k}>"),
         }
     }
 }
@@ -114,6 +118,8 @@ pub enum Kind {
     As(Box<Expr>, Ty),
     /// `e?`: the answer, or leaves the value with the reason why there is none
     Try(Box<Expr>),
+    /// `format!("..", a, name = b)`
+    Format(String, Vec<(Option<String>, Expr)>),
 }
 
 #[derive(Clone, Debug)]
@@ -290,14 +296,22 @@ pub struct Parser {
     file: u16,
     /// Inside `if x {`, `name {` is not read as a shape.
     bare: bool,
-    /// The types written as `T!`
-    tries: Vec<Ty>,
+    /// The types written as `T!` or `Result<T, E>`: the answer and the reason
+    tries: Vec<(Ty, Ty)>,
 }
 
-/// `T!` as a choice: `Ok(T)` or `Err(str)`
-pub fn tried(pos: Pos, t: Ty) -> Decl {
+/// The name of the choice that `T!` (when the reason is a string) and `Result<T, E>` stand for
+pub fn tried_name(t: &str, e: &str) -> String {
+    if e == "str" { format!("{t}!") } else { format!("Result<{t}, {e}>") }
+}
+/// Whether a choice with this name was made by `tried`
+pub fn is_tried(name: &str) -> bool {
+    name.ends_with('!') || name.starts_with("Result<")
+}
+/// `T!` as a choice: `Ok(T)` or `Err(E)`
+pub fn tried(pos: Pos, t: Ty, e: Ty) -> Decl {
     let one = |n: &str, t| (n.to_string(), true, vec![("0".to_string(), t)]);
-    Decl { pos, name: format!("{t}!"), what: What::Choice(vec![one("Ok", t), one("Err", Ty::Name("str".into()))]), data: None }
+    Decl { pos, name: tried_name(&t.to_string(), &e.to_string()), what: What::Choice(vec![one("Ok", t), one("Err", e)]), data: None }
 }
 
 pub fn read(file: u16, src: &str) -> R<Vec<Decl>> {
@@ -306,7 +320,7 @@ pub fn read(file: u16, src: &str) -> R<Vec<Decl>> {
     while p.toks[p.i].0 != T::End {
         out.push(p.decl()?);
     }
-    out.extend(p.tries.drain(..).map(|t| tried(Pos { file, at: 0 }, t)));
+    out.extend(p.tries.drain(..).map(|(t, e)| tried(Pos { file, at: 0 }, t, e)));
     Ok(out)
 }
 
@@ -324,6 +338,13 @@ fn lex(file: u16, s: &str) -> R<Vec<(T, u32)>> {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
+        } else if let (b'\'' | b'b', Some((text, end))) = (c, character(s, if c == b'b' { at + 1 } else { at })) {
+            // 'a' is a string of one character, b'a' its number
+            out.push((if c == b'b' { T::Int(text as i64) } else { T::Str(text.into()) }, at as u32));
+            i = end;
+        } else if let Some((text, end)) = raw(s, at) {
+            out.push((T::Str(text), at as u32));
+            i = end;
         } else if c.is_ascii_alphabetic() || c == b'_' {
             while i < b.len() && word(b[i]) {
                 i += 1;
@@ -372,13 +393,33 @@ fn lex(file: u16, s: &str) -> R<Vec<(T, u32)>> {
             out.push((T::Sym(x), at as u32));
             i += x.len();
         } else {
-            return Err(Fail::new(Pos { file, at: at as u32 }, "K001", "unreadable character", "names use only ASCII letters, digits and `_`", "remove this character"));
+            let (why, fix) = if c == b'\'' { ("one character is written 'a', and a string in double quotes", "write \"..\"") } else { ("names use only ASCII letters, digits and `_`", "remove this character") };
+            return Err(Fail::new(Pos { file, at: at as u32 }, "K001", "unreadable character", why, fix));
         }
     }
     out.push((T::End, s.len().saturating_sub(1) as u32));
     Ok(out)
 }
 
+/// The character between `'` and `'`, and where the text goes on after it
+fn character(s: &str, at: usize) -> Option<(char, usize)> {
+    let inside = s[at..].strip_prefix('\'')?;
+    let end = if let Some(e) = inside.strip_prefix('\\') { 1 + e.char_indices().skip(1).find(|x| x.1 == '\'')?.0 } else { inside.chars().next()?.len_utf8() };
+    if !inside[end..].starts_with('\'') {
+        return None;
+    }
+    let text = if &inside[..end] == "\"" { "\"".into() } else { quoted(&format!("\"{}\"", &inside[..end]), 0).ok()?.0 };
+    let mut c = text.chars();
+    Some((c.next().filter(|_| c.next().is_none())?, at + 2 + end))
+}
+/// `r"a\b"` and `r#"a"b"#`, and where the text goes on after it
+fn raw(s: &str, at: usize) -> Option<(String, usize)> {
+    let rest = s[at..].strip_prefix('r')?;
+    let marks = rest.len() - rest.trim_start_matches('#').len();
+    let inside = rest[marks..].strip_prefix('"')?;
+    let end = inside.find(&format!("\"{}", "#".repeat(marks)))?;
+    Some((inside[..end].into(), at + 1 + marks + 1 + end + 1 + marks))
+}
 /// The string that opens at `at`, and where the text goes on after it
 fn quoted(s: &str, at: usize) -> std::result::Result<(String, usize), (usize, &'static str, &'static str)> {
     let mut out = String::new();
@@ -486,11 +527,14 @@ impl Parser {
                 Ty::List(Box::new(t))
             }
         } else if self.sym("(") {
-            let mut v = vec![self.ty()?];
-            while self.sym(",") {
+            let mut v = Vec::new();
+            while !self.sym(")") {
                 v.push(self.ty()?);
+                if !self.sym(",") {
+                    self.need(")", "at the end of the tuple type")?;
+                    break;
+                }
             }
-            self.need(")", "at the end of the tuple type")?;
             Ty::Tuple(v)
         } else {
             let n = self.id("a type")?;
@@ -504,11 +548,21 @@ impl Parser {
                 }
                 "Result" if self.sym("<") => {
                     let t = self.ty()?;
-                    if self.sym(",") && self.ty()?.to_string() != "str" {
-                        return self.fail("K002", "the reason of a failure is always a `str`", "there is one type for all failures, so that `?` can hand them on", "write T!");
-                    }
+                    let e = if self.sym(",") { self.ty()? } else { Ty::Name("str".into()) };
                     self.need(">", "at the end of the type")?;
-                    self.tried(t)
+                    self.tried(t, e)
+                }
+                "map" | "BTreeMap" | "HashMap" if self.sym("<") => {
+                    let k = self.ty()?;
+                    self.need(",", "between the key and the value")?;
+                    let v = self.ty()?;
+                    self.need(">", "at the end of the type")?;
+                    Ty::Map(Box::new(k), Some(Box::new(v)))
+                }
+                "set" | "BTreeSet" | "HashSet" if self.sym("<") => {
+                    let k = self.ty()?;
+                    self.need(">", "at the end of the type")?;
+                    Ty::Map(Box::new(k), None)
                 }
                 _ => Ty::Name(n),
             }
@@ -517,17 +571,17 @@ impl Parser {
             if self.sym("?") {
                 t = Ty::Opt(Box::new(t));
             } else if self.sym("!") {
-                t = self.tried(t);
+                t = self.tried(t, Ty::Name("str".into()));
             } else {
                 return Ok(t);
             }
         }
     }
     /// `T!`: the answer or why there is none. It is a choice like any other
-    fn tried(&mut self, t: Ty) -> Ty {
-        let n = format!("{t}!");
-        if !self.tries.contains(&t) {
-            self.tries.push(t);
+    fn tried(&mut self, t: Ty, e: Ty) -> Ty {
+        let n = tried_name(&t.to_string(), &e.to_string());
+        if !self.tries.iter().any(|x| tried_name(&x.0.to_string(), &x.1.to_string()) == n) {
+            self.tries.push((t, e));
         }
         Ty::Name(n)
     }
@@ -861,7 +915,7 @@ impl Parser {
         let pos = self.pos();
         if self.sym("(") {
             let mut v = self.patterns(")")?;
-            return Ok(if v.len() == 1 { v.remove(0) } else { Pat::Tuple(v) });
+            return Ok(match v.len() { 0 => Pat::Name("_".into()), 1 => v.remove(0), _ => Pat::Tuple(v) });
         }
         if self.sym("[") {
             return Ok(Pat::Tuple(self.patterns("]")?));
@@ -1336,6 +1390,23 @@ impl Parser {
                         self.need(")", "at the end of matches!")?;
                         self.bare = bare;
                         return k(Kind::Is(Box::new(e), Box::new(p)));
+                    }
+                    "format" if self.is("!") && matches!(self.ahead(1), T::Sym("(")) => {
+                        self.i += 2;
+                        let T::Str(s) = self.t().clone() else {
+                            return self.fail("K002", "format! starts with a string", "it says where the values go", "format!(\"{} of {}\", a, b)");
+                        };
+                        self.i += 1;
+                        let mut v = Vec::new();
+                        let bare = std::mem::replace(&mut self.bare, false);
+                        while self.sym(",") && !self.is(")") {
+                            let name = match (self.t().clone(), self.ahead(1)) { (T::Id(n), T::Sym("=")) => Some(n), _ => None };
+                            self.i += if name.is_some() { 2 } else { 0 };
+                            v.push((name, self.expr()?));
+                        }
+                        self.need(")", "at the end of format!")?;
+                        self.bare = bare;
+                        return k(Kind::Format(s, v));
                     }
                     "if" => {
                         let c = self.cond()?;

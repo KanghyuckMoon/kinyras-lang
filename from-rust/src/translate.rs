@@ -93,6 +93,10 @@ const BUILTIN: &[&str] = &[
     "min", "max", "rem_euclid", "f64", "bit_and", "bit_or", "bit_xor", "shl", "shr", "trailing_zeros", "reverse_bits", "bits", "len", "is_empty", "last", "push", "append", "truncate", "reverse", "sort", "sort_by", "is_some",
     "u8", "u16", "u32", "i32", "from_bits", "is_none", "unwrap", "rng", "rand", "enumerate", "zip", "sum", "count", "any", "all", "first", "dot", "length", "cross", "norm_or", "clamp", "lerp", "smoothstep", "tangent_part", "to_radians", "to_degrees", "first_below",
     // words of the grammar
+    "map", "set", "get", "insert", "or_insert", "remove", "contains", "keys", "values", "clear", "format", "to_string", "parse", "ok", "ok_or", "ok_or_else", "map_err", "is_ok", "is_err", "Ok", "Err", "str",
+    "trim", "trim_start", "trim_end", "starts_with", "ends_with", "find", "rfind", "split", "split_whitespace", "lines", "chars", "bytes", "split_once", "rsplit_once", "strip_prefix", "strip_suffix", "replace", "repeat", "join",
+    "to_lowercase", "to_uppercase", "to_ascii_lowercase", "to_ascii_uppercase", "from_utf8", "char", "code", "is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace", "is_uppercase", "is_lowercase", "is_ascii_alphabetic",
+    "is_ascii_alphanumeric", "is_ascii_digit", "is_ascii_hexdigit", "is_ascii_uppercase", "is_ascii_lowercase", "is_ascii_punctuation", "read_json", "read_toml", "write_json", "write_json_pretty", "write_toml",
     "value", "way", "check", "var", "must", "par", "for", "match", "matches", "in", "truth", "same", "reads", "outside", "kept", "store", "tick", "frame", "copy", "clone",
 ];
 
@@ -179,11 +183,17 @@ impl<'a> Tx<'a> {
             }
             What::Struct(s) => {
                 self.shape_gaps(id, s.ident.span());
+                if let Some(d) = self.data_shape(id) {
+                    return (docs(&s.attrs) + &d, false);
+                }
                 let v: Vec<String> = ts.fields(id).iter().map(|(n, t)| format!("    {}: {},\n", field(n), self.say(t))).collect();
                 (format!("{}value {} {{\n{}}}\n", docs(&s.attrs), name_of(id), v.concat()), false)
             }
             What::Enum(e) => {
                 self.shape_gaps(id, e.ident.span());
+                if let Some(d) = self.data_shape(id) {
+                    return (docs(&e.attrs) + &d, false);
+                }
                 let mut o = format!("{}value {} {{\n", docs(&e.attrs), name_of(id));
                 for v in &e.variants {
                     let ty = |f: &syn::Field, s: &mut Self| {
@@ -283,7 +293,13 @@ impl<'a> Tx<'a> {
             Ty::Int(_) => t.narrow().map_or("int", |n| n.0).into(),
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
-            Ty::Str => "str".into(),
+            Ty::Str | Ty::Char => "str".into(),
+            Ty::Map(k, v) => format!("map<{}, {}>", self.say(k), self.say(v)),
+            Ty::Set(k) => format!("set<{}>", self.say(k)),
+            Ty::Res(t, e) => {
+                let t = if **t == Ty::Unit { "()".into() } else { self.say(t) };
+                if **e == Ty::Str { format!("{t}!") } else { format!("Result<{t}, {}>", self.say(e)) }
+            }
             Ty::Vec(_, n) => format!("v{n}"),
             Ty::List(t) => format!("[{}]", self.say(t)),
             Ty::Arr(t, n) => format!("[{}; {n}]", self.say(t)),
@@ -338,6 +354,11 @@ impl<'a> Tx<'a> {
             }
             syn::Expr::Call(c) if c.args.len() == 1 && matches!(&*c.func, syn::Expr::Path(p) if p.path.is_ident("Some")) => {
                 if let Ty::Opt(t) = t {
+                    self.learn(&c.args[0], t);
+                }
+            }
+            syn::Expr::Call(c) if c.args.len() == 1 && matches!(&*c.func, syn::Expr::Path(p) if p.path.is_ident("Ok")) => {
+                if let Ty::Res(t, _) = t {
                     self.learn(&c.args[0], t);
                 }
             }
@@ -505,6 +526,25 @@ impl<'a> Tx<'a> {
                 return;
             }
         }
+        if let (syn::Expr::MethodCall(_), None) = (&*init.expr, &ty) {
+            match (pat, &init.diverge) {
+                (syn::Pat::Ident(n), None) => {
+                    if let Some(x) = self.place_of(&init.expr) {
+                        self.put(&n.ident.to_string(), Local { kin: x.at(ATOM), ty: x.t, key: key(n.ident.span()) });
+                        return;
+                    }
+                }
+                (syn::Pat::TupleStruct(p), Some((_, other))) if p.path.is_ident("Some") => {
+                    if let (Some((there, x)), syn::Pat::Ident(n), syn::Expr::Block(b)) = (self.lent(&init.expr), strip(&p.elems[0]), &**other) {
+                        let o = self.block(&b.block, None).0;
+                        out.push(format!("if !({there}) {o}"));
+                        self.put(&n.ident.to_string(), Local { kin: x.at(ATOM), ty: x.t, key: key(n.ident.span()) });
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if crate::iter::is_iter(&init.expr) {
             let x = self.own("an iterator kept in a name", init.expr.span());
             self.bind(pat, x);
@@ -552,12 +592,12 @@ impl<'a> Tx<'a> {
                 }
                 let var = if n.mutability.is_some() { "var" } else { "let" };
                 let xs = if open_number(&init.expr) && (t.float() || t.narrow().is_some()) { self.e(&init.expr, Some(&t)).s } else { x.s.clone() };
-                let bare = matches!(&t, Ty::List(_) | Ty::Opt(_)) && (xs.starts_with('[') && !xs.starts_with("[for") || xs == "None") || xs.contains("None") && matches!(t, Ty::Opt(_));
+                let bare = matches!(&t, Ty::List(_) | Ty::Opt(_)) && (xs.starts_with('[') && !xs.starts_with("[for") || xs == "None") || xs.contains("None") && matches!(t, Ty::Opt(_)) || matches!(&t, Ty::Map(..) | Ty::Set(_)) && (xs.contains("map()") || xs.contains("set()")) || matches!(t, Ty::Res(..)) && (xs.contains("Ok(") || xs.contains("Err("));
                 // an array, a small integer written out
                 let told = t.told() && (t.narrow().is_some() && xs.chars().all(|c| c.is_ascii_digit()) || !matches!(&*init.expr, syn::Expr::Path(_) | syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Field(_) | syn::Expr::Index(_) | syn::Expr::Cast(_)) || xs.starts_with(['[', '{']) || xs.starts_with("Some") || xs.starts_with("if ") || xs.starts_with("match "));
                 let say = if (bare || told || matches!(&l.pat, syn::Pat::Type(_))) && t.known() { format!(": {}", self.say(&t)) } else { String::new() };
                 if bare && !t.known() && self.last {
-                    self.own("a list or an option whose type is not known", l.span());
+                    self.own("a list, a map or an option whose type is not known", l.span());
                 }
                 let kin = self.name(&n.ident, if open { Ty::Unknown } else { t });
                 out.push(format!("{var} {kin}{say} = {xs};"));
@@ -737,12 +777,16 @@ impl<'a> Tx<'a> {
                 }
                 self.name(&n.ident, t.clone())
             }
+            syn::Pat::Lit(syn::ExprLit { lit: syn::Lit::Char(c), .. }) if t.int() => (c.value() as u32).to_string(),
             syn::Pat::Lit(l) => {
                 let x = self.e(&syn::Expr::Lit(l.clone()), Some(t));
                 x.s
             }
             syn::Pat::Range(r) => {
-                let s = |e: &Option<Box<syn::Expr>>, f: &mut Self| e.as_ref().map(|e| f.e(e, Some(t)).s).unwrap_or_default();
+                let s = |e: &Option<Box<syn::Expr>>, f: &mut Self| e.as_ref().map(|e| match &**e {
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Char(c), .. }) => (c.value() as u32).to_string(),
+                    e => f.e(e, Some(t)).s,
+                }).unwrap_or_default();
                 let (a, b) = (s(&r.start, self), s(&r.end, self));
                 format!("{a}{}{b}", if matches!(r.limits, syn::RangeLimits::Closed(_)) { "..=" } else { ".." })
             }
@@ -763,8 +807,15 @@ impl<'a> Tx<'a> {
                     let t = if let Ty::Opt(t) = t { (**t).clone() } else { Ty::Unknown };
                     return format!("Some({})", self.pattern(&s.elems[0], &t));
                 }
-                if n == "Ok" || n == "Err" {
-                    return self.gap("errors", p.span()).s;
+                if (n == "Ok" || n == "Err") && s.path.segments.len() == 1 {
+                    let t = match t {
+                        Ty::Res(a, e) => if n == "Ok" { (**a).clone() } else { (**e).clone() },
+                        _ => Ty::Unknown,
+                    };
+                    if t == Ty::Unit {
+                        return format!("{n}(_)");
+                    }
+                    return format!("{n}({})", self.pattern(&s.elems[0], &t));
                 }
                 let Some((id, alt)) = self.alternative(&s.path) else {
                     return self.own("a pattern of a struct", p.span()).s;
@@ -830,6 +881,8 @@ impl<'a> Tx<'a> {
             Ty::F64 => "f64(0.0)".into(),
             Ty::Vec(_, n) => format!("[{}]", vec!["0.0"; *n].join(", ")),
             Ty::Str => "\"\"".into(),
+            Ty::Map(..) => "map()".into(),
+            Ty::Set(_) => "set()".into(),
             Ty::List(_) => "[]".into(),
             Ty::Arr(t, n) => format!("[{}; {n}]", self.zero(t)?),
             Ty::Opt(_) => "None".into(),
@@ -838,7 +891,7 @@ impl<'a> Tx<'a> {
         })
     }
     /// `T::default()`
-    fn default(&mut self, t: &Ty, s: Span) -> X {
+    pub fn default(&mut self, t: &Ty, s: Span) -> X {
         if let Ty::Shape(id) | Ty::Vec(Some(id), _) = t {
             if let Some(m) = self.ts.w.methods.get(&(*id, "default".into())).and_then(|v| v.first()) {
                 self.uses.insert(*m);
@@ -931,7 +984,10 @@ impl<'a> Tx<'a> {
             S::Field(f) => self.field(f),
             S::Index(i) => self.index(i),
             S::Call(c) => self.call(c, want),
-            S::MethodCall(m) => self.method(m, want),
+            S::MethodCall(m) => match self.place_of(x) {
+                Some(x) => x,
+                None => self.method(m, want),
+            },
             S::Macro(m) => self.mac(&m.mac, want),
             S::Tuple(t) => {
                 if t.elems.is_empty() {
@@ -967,8 +1023,15 @@ impl<'a> Tx<'a> {
             }
             S::Struct(s) => self.shape(s, want),
             S::If(i) => self.if_(i, want),
+            S::Match(m) if m.arms.len() == 2 && is_lent(&m.expr) && m.arms.iter().all(|a| a.guard.is_none()) => {
+                let some = |a: &&syn::Arm| matches!(strip(&a.pat), syn::Pat::TupleStruct(p) if p.path.is_ident("Some"));
+                let (Some(a), Some(b)) = (m.arms.iter().find(some), m.arms.iter().find(|a| !some(a))) else { return self.own("this match", x.span()) };
+                let (e, p, a, b) = (&m.expr, &a.pat, &a.body, &b.body);
+                self.e(&syn::parse_quote!(if let #p = #e { #a } else { #b }), want)
+            }
             S::Match(m) => {
                 let on = self.e(&m.expr, None);
+                let on = coded(on, m.arms.iter().map(|a| &a.pat));
                 let mut t = Ty::Unknown;
                 let mut o = format!("match {} {{\n", on.s);
                 let pre = self.pre.take();
@@ -1062,15 +1125,40 @@ impl<'a> Tx<'a> {
             S::Range(_) => self.own("a range that is kept", x.span()),
             S::Closure(_) => self.own("a closure here", x.span()),
             S::Try(t) => {
-                let v = self.e(&t.expr, None);
-                match v.t {
-                    Ty::Opt(t) if self.pre.is_some() && self.inner == 0 => {
+                let w = want.filter(|t| t.known()).map(|t| match &self.ret {
+                    Ty::Res(_, e) => Ty::Res(Box::new(t.clone()), e.clone()),
+                    _ => Ty::Opt(Box::new(t.clone())),
+                });
+                let v = self.e(&t.expr, w.as_ref());
+                match v.t.clone() {
+                    // the type of what a closure gives is not written, so it leaves by hand
+                    Ty::Opt(t) if self.inner > 0 && self.pre.is_some() => {
                         let n = self.new_name();
                         self.pre.as_mut().unwrap().push(format!("let Some({n}) = {} else {{ return None; }};", v.s));
                         X::new(n, *t)
                     }
-                    Ty::Opt(_) => self.own("? inside an expression", x.span()),
-                    _ => self.gap("errors", x.span()),
+                    Ty::Opt(t) => X::new(format!("{}?", v.at(ATOM)), *t),
+                    Ty::Res(t, e) => {
+                        let to = if let Ty::Res(_, e) = &self.ret { (**e).clone() } else { Ty::Unknown };
+                        if *e == to || !e.known() || !to.known() {
+                            return X::new(format!("{}?", v.at(ATOM)), *t);
+                        }
+                        let Ty::Shape(id) = to else { return self.own("an error that becomes another", x.span()) };
+                        let k = self.new_name();
+                        // `#[from]` of thiserror
+                        if let What::Enum(w) = &self.ts.w.items[id].what {
+                            let from = w.variants.iter().find(|v| v.fields.iter().any(|f| f.attrs.iter().any(|a| a.path().is_ident("from")) && self.ts.ty(&self.ts.w.items[id].at, None, &f.ty) == *e));
+                            if let Some(w) = from {
+                                let made = format!("{}::{}({k})", self.say(&Ty::Shape(id)), w.ident);
+                                return X::new(format!("map_err({}, |{k}| {made})?", v.s), *t);
+                            }
+                        }
+                        let made = self.operator(id, "from", vec![X::new(k.clone(), (*e).clone())], x.span());
+                        X::new(format!("map_err({}, |{k}| {})?", v.s, made.s), *t)
+                    }
+                    Ty::No(f) => self.gap(&f, x.span()),
+                    _ if !self.last => X::new("?", Ty::Unknown),
+                    _ => self.own("? of a value whose type is not known", x.span()),
                 }
             }
             S::Let(_) => self.own("let inside a condition", x.span()),
@@ -1128,6 +1216,11 @@ impl<'a> Tx<'a> {
                         Err(_) => self.gap("integers of 8, 16 and 128 bits with a sign", l.span()),
                     }
                 }
+            },
+            syn::Lit::Char(c) => X::new(format!("{:?}", c.value().to_string()), Ty::Char),
+            syn::Lit::ByteStr(b) => match String::from_utf8(b.value()) {
+                Ok(s) => X::new(format!("bytes({s:?})"), Ty::List(Box::new(Ty::Int("u8")))),
+                Err(_) => self.own("bytes that are not text", l.span()),
             },
             syn::Lit::Byte(b) => X::new(b.value().to_string(), Ty::Int("u8")),
             _ => self.gap("text", l.span()),
@@ -1251,7 +1344,7 @@ impl<'a> Tx<'a> {
             l = self.e(&b.left, w.as_ref());
         } else {
             l = self.e(&b.left, hint);
-            let w = if l.t.float() || l.t.int() && !matches!(sym, "shl" | "shr") { Some(l.t.clone()) } else if matches!(l.t, Ty::Vec(..)) && p == 7 { Some(Ty::F32) } else { Some(l.t.clone()).filter(|t| matches!(t, Ty::Opt(_))) };
+            let w = if l.t.float() || l.t.int() && !matches!(sym, "shl" | "shr") { Some(l.t.clone()) } else if matches!(l.t, Ty::Vec(..)) && p == 7 { Some(Ty::F32) } else { Some(l.t.clone()).filter(|t| matches!(t, Ty::Opt(_) | Ty::Res(..) | Ty::Tuple(_)) && t.known()) };
             let old = if logic { self.pre.take() } else { None };
             r = self.e(&b.right, w.as_ref().or(hint));
             if logic {
@@ -1287,6 +1380,13 @@ impl<'a> Tx<'a> {
             // f32 * Quat
             let _ = id;
             return self.own("the operator of a number and a struct", b.span());
+        }
+        // text + number is not there
+        if (l.t == Ty::Str || r.t == Ty::Str) && !compare {
+            if set {
+                return X::new(format!("push(&mut {}, {})", l.s, r.s), Ty::Unit);
+            }
+            return X { s: format!("{} + {}", l.at(6), r.at(7)), t: Ty::Str, p: 6 };
         }
         if compare && matches!(l.t, Ty::List(_) | Ty::Tuple(_)) && !matches!(sym, "==" | "!=") {
             return self.own("ordering of lists or tuples", b.span());
@@ -1360,6 +1460,13 @@ impl<'a> Tx<'a> {
             (Ty::Bool | Ty::F32 | Ty::F64, Ty::Int(_)) if to.narrow().is_some() => format!("{}({})", to.narrow().unwrap().0, x.s),
             (Ty::F64 | Ty::Int(_), Ty::F32) => format!("f32({})", x.s),
             (Ty::F32 | Ty::Int(_), Ty::F64) => format!("f64({})", x.s),
+            (Ty::Char, Ty::Char) | (Ty::Str, Ty::Str) => return x,
+            (Ty::Char, Ty::Str) => return X { t: Ty::Str, ..x },
+            (Ty::Char, Ty::Int(_)) => match to.narrow() {
+                Some((n, _)) => format!("{n}(code({}))", x.s),
+                None => format!("code({})", x.s),
+            },
+            (Ty::Int("u8"), Ty::Char) => format!("char(int({}))", x.s),
             (Ty::Bool, Ty::Int(_)) => format!("int({})", x.s),
             // Rust stops at the smallest number
             (Ty::F32 | Ty::F64, Ty::Int(_)) if to.unsigned() => format!("max(int({}), 0)", x.s),
@@ -1475,13 +1582,13 @@ impl<'a> Tx<'a> {
             }
             return X::new(format!("{s}[{a}..{z}]"), b.t);
         }
-        let k = self.e(&i.index, None);
+        let k = self.e(&i.index, if let Ty::Map(k, _) = &b.t { Some(&**k).filter(|k| k.known()) } else { None });
         let t = match &b.t {
+            Ty::Map(_, t) => return X::new(format!("{s}[{}]", k.s), (**t).clone()),
             Ty::List(t) | Ty::Arr(t, _) => (**t).clone(),
             Ty::Vec(..) => Ty::F32,
             Ty::No(f) => return self.gap(&f.clone(), i.span()),
             Ty::Unknown => Ty::Unknown,
-            Ty::Str => return self.gap("text", i.span()),
             Ty::Shape(_) => return self.gap("traits", i.span()),
             _ => return self.own("this index", i.span()),
         };
@@ -1582,6 +1689,13 @@ impl<'a> Tx<'a> {
                 syn::Expr::Let(l) => {
                     if !plain.is_empty() {
                         v.push(ends(std::mem::take(&mut plain).join(" && ")));
+                    }
+                    if let syn::Pat::TupleStruct(p) = strip(&l.pat) {
+                        if let (true, syn::Pat::Ident(n), Some((there, x))) = (p.path.is_ident("Some"), strip(&p.elems[0]), if is_lent(&l.expr) { self.lent(&l.expr) } else { None }) {
+                            self.put(&n.ident.to_string(), Local { kin: x.at(ATOM), ty: x.t, key: key(n.ident.span()) });
+                            plain.push(there);
+                            continue;
+                        }
                     }
                     let x = self.e(&l.expr, None);
                     let p = self.pattern(&l.pat, &x.t);
@@ -1684,6 +1798,9 @@ impl<'a> Tx<'a> {
                 return self.gap("lending a part of a list to change", e.span()).s;
             }
             if !matches!(place, syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_)) {
+                if let Some(x) = self.place_of(place) {
+                    return format!("&mut {}", x.s);
+                }
                 return self.own("lending something that has no place", e.span()).s;
             }
             let x = self.e(place, None);
@@ -1767,6 +1884,10 @@ impl<'a> Tx<'a> {
             if n[0] == "Some" {
                 return X::new(format!("Some({})", v[0].s), Ty::Opt(Box::new(v[0].t.clone())));
             }
+            if n[0] == "Ok" || n[0] == "Err" {
+                let t = Box::new(v[0].t.clone());
+                return X::new(format!("{}({})", n[0], v[0].s), if n[0] == "Ok" { Ty::Res(t, Box::new(Ty::Unknown)) } else { Ty::Res(Box::new(Ty::Unknown), t) });
+            }
         }
         if let Some(m) = self.function_named(&n) {
             if self.ts.sig(m).params.iter().any(|p| p.inout || matches!(p.ty, Ty::Fn(..))) {
@@ -1775,7 +1896,10 @@ impl<'a> Tx<'a> {
             return self.invoke_x(m, v);
         }
         let last = n.last().unwrap().clone();
-        if n.len() == 2 && matches!(n[0].as_str(), "f32" | "f64" | "i32" | "u32" | "u8" | "u16" | "usize" | "i64" | "u64" | "Vec" | "Option" | "String" | "Clone" | "ToString" | "str") {
+        if n.len() == 2 && matches!(n[0].as_str(), "f32" | "f64" | "i32" | "u32" | "u8" | "u16" | "usize" | "i64" | "u64" | "Vec" | "Option" | "String" | "Clone" | "ToString" | "str" | "char" | "ToOwned" | "Into") {
+            if last == "new" && n[0] == "String" {
+                return X::new("\"\"", Ty::Str);
+            }
             if last == "from" {
                 let t = self.ts.ty(&self.at, None, &syn::parse_str(&n[0]).unwrap());
                 return self.convert(v[0].clone(), &t, q.span());
@@ -1855,7 +1979,33 @@ impl<'a> Tx<'a> {
                     }
                     return X::new(format!("Some({})", listed(self, X { t: t.clone(), ..x })), Ty::Opt(Box::new(t)));
                 }
-                "Ok" | "Err" => return self.gap("errors", c.span()),
+                "Ok" | "Err" => {
+                    let (w, other) = match want {
+                        Some(Ty::Res(t, e)) if last == "Ok" => ((**t).clone(), (**e).clone()),
+                        Some(Ty::Res(t, e)) => ((**e).clone(), (**t).clone()),
+                        _ => (Ty::Unknown, Ty::Unknown),
+                    };
+                    let mut x = self.e(args[0], (w != Ty::Unknown).then_some(&w));
+                    if w == Ty::Str && x.t != Ty::Str && last == "Err" && self.last {
+                        return self.own("a reason that is not a string", c.span());
+                    }
+                    self.learn(args[0], &w);
+                    x.t.learn(&w);
+                    let t = x.t.clone();
+                    let s = if t == Ty::Unit {
+                        if !x.s.is_empty() {
+                            match &mut self.pre {
+                                Some(p) => p.push(if x.s.ends_with([';', '}']) { x.s } else { format!("{};", x.s) }),
+                                None => _ = self.own("a call without an answer inside Ok", c.span()),
+                            }
+                        }
+                        "()".into()
+                    } else {
+                        listed(self, x)
+                    };
+                    let (t, other) = (Box::new(t), Box::new(other));
+                    return X::new(format!("{last}({s})"), if last == "Ok" { Ty::Res(t, other) } else { Ty::Res(other, t) });
+                }
                 "Box" => return self.gap("Box, Rc, Cell", c.span()),
                 _ => {}
             }
@@ -1888,7 +2038,49 @@ impl<'a> Tx<'a> {
         let ty = n[n.len() - 2].as_str();
         match (ty, last) {
             ("Vec", "new" | "with_capacity") => X::new("[]", want.filter(|t| matches!(t, Ty::List(_))).cloned().unwrap_or(Ty::List(Box::new(Ty::Unknown)))),
-            ("String", _) => self.gap("text", c.span()),
+            ("String", "new" | "with_capacity") => X::new("\"\"", Ty::Str),
+            ("String" | "str", "from" | "from_utf8" | "from_utf8_lossy") => {
+                let x = self.e(args[0], None);
+                match last {
+                    "from" => X { t: Ty::Str, ..x },
+                    "from_utf8" => X::new(format!("from_utf8({})", x.s), Ty::Res(Box::new(Ty::Str), Box::new(Ty::Str))),
+                    _ => self.own("text from bytes that are not text", c.span()),
+                }
+            }
+            ("String", _) if n.len() == 2 && args.len() == 1 => {
+                let x = self.e(args[0], None);
+                self.apply_path(p, vec![x])
+            }
+            ("HashMap" | "BTreeMap" | "FxHashMap", "new" | "with_capacity") => X::new("map()", want.filter(|t| matches!(t, Ty::Map(..))).cloned().unwrap_or(Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown)))),
+            ("HashSet" | "BTreeSet" | "FxHashSet", "new" | "with_capacity") => X::new("set()", want.filter(|t| matches!(t, Ty::Set(..))).cloned().unwrap_or(Ty::Set(Box::new(Ty::Unknown)))),
+            ("HashMap" | "BTreeMap" | "HashSet" | "BTreeSet", "from" | "from_iter") => {
+                let e = args[0];
+                let w = match want {
+                    Some(t @ (Ty::Map(..) | Ty::Set(_))) => t.clone(),
+                    _ if ty.ends_with("Map") => Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown)),
+                    _ => Ty::Set(Box::new(Ty::Unknown)),
+                };
+                let it = match (e, &w) {
+                    (syn::Expr::Array(a), Ty::Set(i)) => {
+                        let x = self.as_list(a, Some(&**i).filter(|t| t.known()));
+                        self.scope.push(HashMap::new());
+                        It::of_list(x)
+                    }
+                    (syn::Expr::Array(a), Ty::Map(k, v)) => {
+                        let t = Ty::Tuple(vec![(**k).clone(), (**v).clone()]);
+                        let x = self.as_list(a, Some(&t).filter(|t| t.known()));
+                        self.scope.push(HashMap::new());
+                        It::of_list(x)
+                    }
+                    _ => self.source(e),
+                };
+                self.gathered(it, w)
+            }
+            ("serde_json" | "toml", "from_str" | "to_string" | "to_string_pretty" | "from_slice" | "from_value" | "to_value" | "to_vec") => self.data_call(ty, last, c, want),
+            ("char", "from") => {
+                let x = self.e(args[0], Some(&Ty::Int("u8")));
+                self.convert(x, &Ty::Char, c.span())
+            }
             ("mem", "swap") => {
                 let (a, b) = (self.arg(args[0], &Ty::Unknown, true), self.arg(args[1], &Ty::Unknown, true));
                 let (a, b) = (a.trim_start_matches("&mut ").to_string(), b.trim_start_matches("&mut ").to_string());
@@ -1932,7 +2124,7 @@ impl<'a> Tx<'a> {
                 self.needs(&t, c.span());
                 self.default(&t, c.span())
             }
-            ("f32" | "f64" | "usize" | "u32" | "i32" | "i64" | "u64" | "u8" | "u16" | "cmp" | "Vec" | "Option", _) => {
+            ("f32" | "f64" | "usize" | "u32" | "i32" | "i64" | "u64" | "u8" | "u16" | "cmp" | "Vec" | "Option" | "ToString", _) => {
                 let w = match ty { "f32" => Some(Ty::F32), "f64" => Some(Ty::F64), _ => None }.filter(|_| last != "from");
                 let v: Vec<X> = args.iter().map(|e| self.e(e, w.as_ref())).collect();
                 if ty == "cmp" {
@@ -1977,12 +2169,51 @@ impl<'a> Tx<'a> {
         if crate::iter::is_iter(&syn::Expr::MethodCall(m.clone())) {
             return self.own("an iterator that is kept", m.span());
         }
+        // `m.entry(k).or_default().push(x)`: the place gets a name for as long as the call is read
+        if let syn::Expr::MethodCall(_) = r {
+            if let Some(x) = self.place_of(r) {
+                let id = syn::Ident::new("kin_place", r.span());
+                let at = (key(r.span()).0, key(r.span()).1 + 400_000);
+                let map = if let syn::Expr::MethodCall(f) = r { if let syn::Expr::MethodCall(f) = &*f.receiver { Some((*f.receiver).clone()) } else { None } } else { None };
+                self.scope.push(HashMap::new());
+                self.put("kin_place", Local { kin: x.at(ATOM), ty: x.t, key: at });
+                let mut m = m.clone();
+                m.receiver = Box::new(syn::parse_quote!(#id));
+                let out = self.method(&m, want);
+                let t = self.scope.pop().unwrap().remove("kin_place").unwrap().ty;
+                if let Some(e) = map {
+                    self.learn(&e, &Ty::Map(Box::new(Ty::Unknown), Box::new(t)));
+                }
+                return out;
+            }
+        }
         // what a number is decides itself only here: (0.5).max(x)
         let hint = if open_number(&m.receiver) { want.filter(|t| t.float()) } else { None };
         let a = match &*m.receiver {
             syn::Expr::Array(v) if matches!(n.as_str(), "contains" | "iter") => self.as_list(v, None),
-            r => self.e(r, hint),
+            r => {
+                // what `parse` and its like read is said behind them
+                let res = |t: &Ty| Ty::Res(Box::new(t.clone()), Box::new(Ty::Unknown));
+                let w = match (n.as_str(), want) {
+                    ("map_err" | "context" | "with_context" | "or_else", Some(Ty::Res(t, _))) => Some(res(t)),
+                    ("ok", Some(Ty::Opt(t))) => Some(res(t)),
+                    ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else", Some(t)) => Some(res(t)),
+                    _ => None,
+                };
+                let reads = matches!(r, syn::Expr::MethodCall(m) if ["parse", "map_err", "context", "with_context", "ok"].contains(&m.method.to_string().as_str()) && m.turbofish.is_none()) || matches!(r, syn::Expr::Call(c) if matches!(&*c.func, syn::Expr::Path(p) if p.path.segments.last().unwrap().ident == "from_str"));
+                let w = match (w, n.as_str(), want, r) {
+                    // `s.parse().ok().unwrap_or(0)`: an option
+                    (Some(_), "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else", Some(t), syn::Expr::MethodCall(m)) if m.method == "ok" => Some(Ty::Opt(Box::new(t.clone()))),
+                    (w, ..) => w,
+                };
+                self.e(r, hint.or(w.as_ref().filter(|_| reads)))
+            }
         };
+        self.called(m, a, want)
+    }
+    /// A method on a value that is already read
+    pub fn called(&mut self, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X {
+        let n = m.method.to_string();
         // a method of the program
         if let Ty::Shape(id) | Ty::Vec(Some(id), _) = a.t {
             if let Some(f) = self.ts.w.methods.get(&(id, n.clone())).and_then(|v| v.iter().find(|m| matches!(self.ts.w.items[**m].what, What::Method { .. }))) {
@@ -2059,7 +2290,7 @@ impl<'a> Tx<'a> {
                     Ok((e, p, g))
                 });
                 let Ok((e, p, g)) = r else { return self.own("this matches!", m.span()) };
-                let x = self.e(&e, None);
+                let x = coded(self.e(&e, None), [&p].into_iter());
                 self.scope.push(HashMap::new());
                 let q = self.pattern(&p, &x.t);
                 let g = g.map(|g| self.e(&g, Some(&Ty::Bool)).s);
@@ -2069,9 +2300,60 @@ impl<'a> Tx<'a> {
                     Some(g) => X::new(format!("match {} {{ {q} if {g} => true, _ => false, }}", x.s), Ty::Bool),
                 }
             }
-            "format" | "write" | "writeln" | "concat" | "stringify" => self.gap("text", m.span()),
+            "format" | "anyhow" | "eyre" => self.written(m.tokens.clone(), m.span()),
+            "write" | "writeln" => {
+                let r = m.parse_body_with(|s: syn::parse::ParseStream| {
+                    let e: Expr = s.parse()?;
+                    s.parse::<Option<Token![,]>>()?;
+                    Ok((e, s.parse::<proc_macro2::TokenStream>()?))
+                });
+                let Ok((to, rest)) = r else { return self.own("this write!", m.span()) };
+                let to = if let Expr::Reference(r) = to { *r.expr } else { to };
+                let t = self.e(&to, None).t;
+                if t != Ty::Str {
+                    return if self.last { self.gap("files, processes, time", m.span()) } else { X::new("?", Ty::Unknown) };
+                }
+                let p = self.arg(&to, &Ty::Str, true);
+                let mut x = if rest.is_empty() { X::new("\"\"", Ty::Str) } else { self.written(rest, m.span()) };
+                if n == "writeln" {
+                    // the text is the first thing in it
+                    let at = x.s.find('"').map(|a| a + 1);
+                    let end = at.and_then(|a| { let mut e = a; let b = x.s.as_bytes(); while e < b.len() && b[e] != b'"' { e += if b[e] == b'\\' { 2 } else { 1 }; } (e < b.len()).then_some(e) });
+                    match end {
+                        Some(e) => x.s.insert_str(e, "\\n"),
+                        None => return X::new("?", Ty::Unknown),
+                    }
+                }
+                let k = self.new_name();
+                match &mut self.pre {
+                    Some(v) => v.push(format!("push({p}, {});", x.s)),
+                    None => return self.own("write! inside an expression", m.span()),
+                }
+                let ok = Ty::Res(Box::new(Ty::Unit), Box::new(Ty::Str));
+                X::new(format!("{{ let {k}: ()! = Ok(()); {k} }}"), ok)
+            }
+            "concat" | "stringify" => self.own("text put together by a macro", m.span()),
             "println" | "eprintln" | "print" | "eprint" | "dbg" => self.gap("printing", m.span()),
-            "bail" | "anyhow" | "ensure" => self.gap("errors", m.span()),
+            "bail" => {
+                let x = self.written(m.tokens.clone(), m.span());
+                X::new(format!("return Err({});", x.s), Ty::Never)
+            }
+            "ensure" => {
+                let r = m.parse_body_with(|s: syn::parse::ParseStream| {
+                    let e: Expr = s.parse()?;
+                    s.parse::<Option<Token![,]>>()?;
+                    Ok((e, s.parse::<proc_macro2::TokenStream>()?))
+                });
+                let Ok((c, rest)) = r else { return self.own("this ensure!", m.span()) };
+                if rest.is_empty() {
+                    return self.own("ensure! without words", m.span());
+                }
+                let c = self.e(&c, Some(&Ty::Bool)).s;
+                let old = self.pre.replace(Vec::new());
+                let x = self.written(rest, m.span());
+                let v = std::mem::replace(&mut self.pre, old).unwrap();
+                X::new(format!("if !({c}) {{\n{}\nreturn Err({}); }}", v.join("\n"), x.s), Ty::Unit)
+            }
             "include_str" | "include_bytes" | "env" | "option_env" => self.gap("files, processes, time", m.span()),
             "json" => self.gap("serde", m.span()),
             _ => {
@@ -2087,6 +2369,24 @@ impl<'a> Tx<'a> {
     pub fn source(&mut self, e: &syn::Expr) -> It {
         crate::iter::source(self, e)
     }
+}
+
+/// Ranges of characters are ranges of their numbers
+fn coded<'a>(x: X, p: impl Iterator<Item = &'a syn::Pat>) -> X {
+    struct R(bool);
+    impl<'a> syn::visit::Visit<'a> for R {
+        fn visit_expr_range(&mut self, _: &'a syn::ExprRange) {
+            self.0 = true;
+        }
+    }
+    let mut r = R(false);
+    p.for_each(|p| syn::visit::Visit::visit_pat(&mut r, p));
+    if x.t == Ty::Char && r.0 { X::new(format!("code({})", x.s), Ty::Int("i64")) } else { x }
+}
+
+/// `m.get_mut(&k)`, `xs.last_mut()`
+fn is_lent(e: &syn::Expr) -> bool {
+    matches!(e, syn::Expr::MethodCall(m) if ["get_mut", "last_mut", "first_mut"].contains(&m.method.to_string().as_str()) || m.method == "find" && matches!(&*m.receiver, syn::Expr::MethodCall(r) if r.method == "iter_mut"))
 }
 
 /// Finds out whether an expression reads a place through something that may move

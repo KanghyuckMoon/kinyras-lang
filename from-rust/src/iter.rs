@@ -5,7 +5,7 @@ use crate::types::Ty;
 use std::collections::HashMap;
 use syn::spanned::Spanned;
 
-const MAKERS: &[&str] = &["iter", "into_iter", "iter_mut", "par_iter", "into_par_iter", "par_iter_mut", "chunks", "chunks_exact", "windows", "par_chunks", "drain", "keys", "values", "bytes", "chars", "lines", "split_whitespace"];
+const MAKERS: &[&str] = &["iter", "into_iter", "iter_mut", "par_iter", "into_par_iter", "par_iter_mut", "chunks", "chunks_exact", "windows", "par_chunks", "drain", "keys", "values", "into_keys", "into_values", "values_mut", "bytes", "chars", "lines", "split_whitespace", "split"];
 const ADAPTERS: &[&str] = &["map", "filter", "filter_map", "flat_map", "flatten", "enumerate", "zip", "rev", "skip", "take", "step_by", "copied", "cloned", "take_while", "skip_while", "map_while", "chain", "by_ref", "into_iter", "iter", "peekable", "inspect", "cycle", "scan", "into_par_iter", "with_min_len", "fuse"];
 
 pub fn is_iter(e: &syn::Expr) -> bool {
@@ -26,6 +26,10 @@ pub enum Head {
     Range(String, String, bool, Ty),
     Enumerate(String, Ty),
     Zip(String, Ty, String, Ty),
+    /// The keys and the values of a map
+    Pairs(String, Ty, Ty),
+    /// The keys, or the values, of a map or a set
+    Each(String, Ty),
 }
 
 /// A loop being written. It owns one scope of names, which whoever uses it takes away
@@ -45,6 +49,10 @@ pub struct It {
 }
 
 impl It {
+    /// Over the items of a list that is already written. The scope is opened by the caller
+    pub fn of_list(x: X) -> It {
+        It::new(Head::List(x.s, x.t))
+    }
     fn new(head: Head) -> It {
         It { par: false, head, pat: None, pre: Vec::new(), item: None, outer: Vec::new(), lent: None }
     }
@@ -54,6 +62,7 @@ impl It {
             Head::Range(a, b, c, _) => format!("{a}{}{b}", if *c { "..=" } else { ".." }),
             Head::Enumerate(s, _) => format!("enumerate({s})"),
             Head::Zip(a, _, b, _) => format!("zip({a}, {b})"),
+            Head::Pairs(s, ..) | Head::Each(s, _) => s.clone(),
         }
     }
     /// `for x in xs {` and the lines before the item
@@ -75,6 +84,8 @@ impl It {
             Head::Range(.., t) => t.clone(),
             Head::Enumerate(_, t) => Ty::Tuple(vec![Ty::Int("usize"), of(t)]),
             Head::Zip(_, a, _, b) => Ty::Tuple(vec![of(a), of(b)]),
+            Head::Pairs(_, k, v) => Ty::Tuple(vec![k.clone(), v.clone()]),
+            Head::Each(_, t) => t.clone(),
         }
     }
 }
@@ -142,6 +153,8 @@ fn over(t: &mut Tx, x: X, e: &syn::Expr) -> It {
             }
             It::new(Head::List(x.s, Ty::List(Box::new(Ty::Unknown))))
         }
+        Ty::Map(k, v) => It::new(Head::Pairs(x.s.clone(), (**k).clone(), (**v).clone())),
+        Ty::Set(k) => It::new(Head::Each(x.s.clone(), (**k).clone())),
         Ty::Opt(_) => {
             t.own("a loop over an option", e.span());
             It::new(Head::List(x.s, Ty::List(Box::new(Ty::Unknown))))
@@ -188,10 +201,46 @@ fn chain(t: &mut Tx, m: &syn::ExprMethodCall) -> It {
                 it.item = Some(X::new(item, x.t.item().map_or(Ty::Unknown, |t| Ty::List(Box::new(t.clone())))));
                 return it;
             }
+            "keys" | "values" | "into_keys" | "into_values" | "values_mut" | "bytes" | "chars" | "lines" | "split_whitespace" | "split" => {
+                let x = t.e(&m.receiver, None);
+                let r = match (&x.t, n.as_str()) {
+                    (Ty::Map(k, v), "keys" | "into_keys") => It::new(Head::Each(format!("keys({})", x.s), if n.contains("keys") { (**k).clone() } else { (**v).clone() })),
+                    (Ty::Map(_, v), "values" | "into_values") => It::new(Head::Each(format!("values({})", x.s), (**v).clone())),
+                    (Ty::Map(_, v), "values_mut") => {
+                        let k = t.new_name();
+                        let mut it = It::new(Head::Each(format!("keys({})", x.s), Ty::Unknown));
+                        it.item = Some(X::new(format!("{}[{k}]", x.at(ATOM)), (**v).clone()));
+                        it.pat = Some(k);
+                        it.lent = Some(x.s.clone());
+                        it
+                    }
+                    (Ty::Str, "bytes" | "chars" | "lines" | "split_whitespace") => It::new(Head::List(format!("{n}({})", x.s), Ty::List(Box::new(match n.as_str() { "bytes" => Ty::Int("u8"), "chars" => Ty::Char, _ => Ty::Str })))),
+                    (Ty::Str, "split") => match t.pattern_text(arg.unwrap()) {
+                        Some(p) => It::new(Head::List(format!("split({}, {p})", x.s), Ty::List(Box::new(Ty::Str)))),
+                        None => It::new(Head::List("?".into(), Ty::List(Box::new(Ty::Str)))),
+                    },
+                    // a method of the program with such a name
+                    (Ty::Shape(_), _) => {
+                        let x = t.called(m, x, None);
+                        t.scope.push(HashMap::new());
+                        return over(t, x, &m.receiver);
+                    }
+                    (Ty::Unknown, _) if !t.last => It::new(Head::List("?".into(), Ty::List(Box::new(Ty::Unknown)))),
+                    (Ty::No(f), _) => {
+                        let f = f.clone();
+                        t.gap(&f, s);
+                        It::new(Head::List("?".into(), Ty::List(Box::new(Ty::Unknown))))
+                    }
+                    _ => {
+                        t.own(format!("the iterator {n}"), s);
+                        It::new(Head::List("?".into(), Ty::List(Box::new(Ty::Unknown))))
+                    }
+                };
+                t.scope.push(HashMap::new());
+                return r;
+            }
             _ => {
                 match n.as_str() {
-                    "bytes" | "chars" | "lines" | "split_whitespace" => t.gap("text", s),
-                    "keys" | "values" => t.gap("maps", s),
                     "par_iter_mut" | "par_chunks" => t.gap("changing a list on all cores", s),
                     _ => t.own(format!("the iterator {n}"), s),
                 };
@@ -478,6 +527,12 @@ impl Tx<'_> {
         let p = if let syn::Pat::Type(t) = strip(p) { &*t.pat } else { p };
         let ty = it.item_ty();
         if let Some(x) = it.item.take() {
+            if let (Some(_), syn::Pat::Ident(n), Head::Each(..)) = (&it.lent, strip(p), &it.head) {
+                // the values of a map, by their keys
+                self.put(&n.ident.to_string(), Local { kin: x.s, ty: x.t, key: key(n.ident.span()) });
+                it.lent = None;
+                return;
+            }
             if it.lent.is_some() {
                 self.own("items that change and are given other names", p.span());
             }
@@ -550,6 +605,28 @@ impl Tx<'_> {
                     it.pat = Some(k);
                     return;
                 }
+                (Head::Pairs(m, ..), syn::Pat::Tuple(v)) if v.elems.len() == 2 => {
+                    let Ty::Tuple(t) = &ty else { unreachable!() };
+                    let k = match strip(&v.elems[0]) {
+                        syn::Pat::Ident(n) => self.name(&n.ident, t[0].clone()),
+                        syn::Pat::Wild(_) => self.new_name(),
+                        q => {
+                            let k = self.new_name();
+                            let v = self.bind(q, X::new(k.clone(), t[0].clone()));
+                            it.pre.extend(v);
+                            k
+                        }
+                    };
+                    match strip(&v.elems[1]) {
+                        syn::Pat::Ident(n) => self.put(&n.ident.to_string(), Local { kin: format!("{}[{k}]", atom(m)), ty: t[1].clone(), key: key(n.ident.span()) }),
+                        syn::Pat::Wild(_) => {}
+                        p => _ = self.own("this pattern of items that change", p.span()),
+                    }
+                    it.head = Head::Each(format!("keys({m})"), t[0].clone());
+                    it.lent = None;
+                    it.pat = Some(k);
+                    return;
+                }
                 _ => {
                     self.own("this loop over items that change", p.span());
                     return;
@@ -570,7 +647,7 @@ impl Tx<'_> {
             }
         }
         match (&it.head, p) {
-            (Head::Enumerate(..) | Head::Zip(..), syn::Pat::Tuple(v)) if v.elems.len() == 2 => {
+            (Head::Enumerate(..) | Head::Zip(..) | Head::Pairs(..), syn::Pat::Tuple(v)) if v.elems.len() == 2 => {
                 let Ty::Tuple(t) = &ty else { unreachable!() };
                 let mut names = Vec::new();
                 for (p, t) in v.elems.iter().zip(t) {
@@ -587,10 +664,10 @@ impl Tx<'_> {
                 }
                 it.pat = Some(format!("({})", names.join(", ")));
             }
-            (Head::List(..) | Head::Range(..), syn::Pat::Ident(n)) if n.mutability.is_none() && n.subpat.is_none() => {
+            (Head::List(..) | Head::Range(..) | Head::Each(..), syn::Pat::Ident(n)) if n.mutability.is_none() && n.subpat.is_none() => {
                 it.pat = Some(self.name(&n.ident, ty));
             }
-            (Head::List(..) | Head::Range(..), syn::Pat::Wild(_)) => it.pat = Some("_".into()),
+            (Head::List(..) | Head::Range(..) | Head::Each(..), syn::Pat::Wild(_)) => it.pat = Some("_".into()),
             (_, p) => {
                 let x = self.item(it);
                 let v = self.bind(p, x);
@@ -617,7 +694,7 @@ impl Tx<'_> {
         }
         let t = it.item_ty();
         let x = match &it.head {
-            Head::List(..) | Head::Range(..) => {
+            Head::List(..) | Head::Range(..) | Head::Each(..) => {
                 let k = self.new_name();
                 it.pat = Some(k.clone());
                 X::new(k, t)
@@ -786,13 +863,14 @@ impl Tx<'_> {
                         return self.gap(&f, s);
                     }
                     Some(Ty::Str) => {
-                        self.scope.pop();
-                        return self.gap("text", s);
+                        let x = self.as_text(it);
+                        if !matches!(x.t.item(), Some(Ty::Str | Ty::Char)) && self.last {
+                            return self.own("a string gathered from values whose type is not known", s);
+                        }
+                        return X::new(format!("join({}, \"\")", x.s), Ty::Str);
                     }
-                    Some(Ty::Opt(_)) => {
-                        self.scope.pop();
-                        return self.own("collect into an option", s);
-                    }
+                    Some(w @ (Ty::Map(..) | Ty::Set(_))) => return self.gathered(it, w.clone()),
+                    Some(Ty::Opt(_) | Ty::Res(..)) => return self.whole_or_none(it, w.clone().unwrap(), s),
                     _ => {}
                 }
                 if let (Some(Ty::List(t)), Some(x)) = (&w, &mut it.item) {
@@ -1014,6 +1092,81 @@ impl Tx<'_> {
                 self.own(format!("{n} at the end of a chain"), s)
             }
         }
+    }
+    /// The items as a map or a set, whichever `t` is
+    pub fn gathered(&mut self, it: It, mut t: Ty) -> X {
+        let x = self.as_text(it);
+        let i = match &x.t {
+            Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+            Ty::Set(k) => (**k).clone(),
+            l => l.item().cloned().unwrap_or(Ty::Unknown),
+        };
+        match (&mut t, &i) {
+            (Ty::Map(a, b), Ty::Tuple(v)) if v.len() == 2 => {
+                a.learn(&v[0]);
+                b.learn(&v[1]);
+            }
+            (Ty::Set(a), i) => _ = a.learn(i),
+            _ => {}
+        }
+        let word = if matches!(t, Ty::Map(..)) { "map" } else { "set" };
+        self.made(word, x, t)
+    }
+    /// `map([..])` or `set([..])` of a list
+    pub fn made(&mut self, word: &str, x: X, t: Ty) -> X {
+        // an item that needs to be told its type gets it from the map
+        if t.known() && (t.told() || matches!(&t, Ty::Map(_, v) if matches!(**v, Ty::List(_) | Ty::Opt(_) | Ty::Map(..) | Ty::Set(_)))) {
+            let (k, say) = (self.new_name(), self.say(&t));
+            return X::new(format!("{{ let {k}: {say} = {word}({}); {k} }}", x.s), t);
+        }
+        X::new(format!("{word}({})", x.s), t)
+    }
+    /// `collect::<Result<Vec<_>, _>>()`, and the same into an option: the first that fails is the answer
+    fn whole_or_none(&mut self, mut it: It, want: Ty, s: proc_macro2::Span) -> X {
+        let x = match it.item.take() {
+            Some(x) => x,
+            None => self.item(&mut it),
+        };
+        let mut t = want;
+        let (inside, res) = match (&mut t, &x.t) {
+            (Ty::Opt(l), Ty::Opt(i)) => (l, i.clone()),
+            (Ty::Res(l, e), Ty::Res(i, f)) => {
+                e.learn(f);
+                (l, i.clone())
+            }
+            _ => {
+                self.scope.pop();
+                return if self.last { self.own("collect into an option or a result", s) } else { X::new("?", t) };
+            }
+        };
+        let kind = match &mut **inside {
+            Ty::Set(k) => { k.learn(&res); "set" }
+            Ty::Map(a, b) => {
+                if let Ty::Tuple(v) = &*res {
+                    if let [k, v] = &v[..] {
+                        a.learn(k);
+                        b.learn(v);
+                    }
+                }
+                "map"
+            }
+            Ty::Unit => "",
+            l => { l.learn(&Ty::List(res.clone())); "list" }
+        };
+        if !t.known() || !it.outer.is_empty() || kind.is_empty() {
+            self.scope.pop();
+            return if self.last || t.known() { self.own("collect into an option or a result", s) } else { X::new("?", t) };
+        }
+        let (all, bad, v, r) = (self.new_name(), self.new_name(), self.new_name(), self.new_name());
+        let (list, say) = (self.say(&Ty::List(res)), self.say(&t));
+        let all_of = if kind == "list" { all.clone() } else { format!("{kind}({all})") };
+        let text = if let Ty::Res(_, e) = &t {
+            let e = self.say(e);
+            self.run(&format!("var {all}: {list} = [];\nvar {bad}: {e}? = None;"), &it, &format!("match {} {{\nOk({v}) => {{ push(&mut {all}, {v}); }}\nErr({v}) => {{ {bad} = Some({v}); break; }}\n}}", x.s), &format!("let {r}: {say} = match {bad} {{ Some({v}) => Err({v}), None => Ok({all_of}) }};\n{r}"))
+        } else {
+            self.run(&format!("var {all}: {list} = [];\nvar {bad} = false;"), &it, &format!("if let Some({v}) = {} {{ push(&mut {all}, {v}); }} else {{ {bad} = true; break; }}", x.s), &format!("if {bad} {{ None }} else {{ Some({all_of}) }}"))
+        };
+        X::new(text, t)
     }
     /// The type after a name, where the text alone could be read differently
     fn note(&mut self, t: &Ty, start: &str) -> String {

@@ -22,7 +22,7 @@ fn build(name: &str, text: &str, names: &[&str]) -> PathBuf {
     out
 }
 fn answer() -> rows::Sum {
-    let r = |n: usize, name| Row { at: (0..n).map(|k| [k as f32, 1.0, 0.0]).collect(), name, mark: (n > 2).then_some((n as i64, true)) };
+    let r = |n: usize, name: &str| Row { at: (0..n).map(|k| [k as f32, 1.0, 0.0]).collect(), name: name.into(), mark: (n > 2).then_some((n as i64, true)) };
     rows::weigh(&[r(2, "two"), r(5, "five"), r(3, "three")], [2.0, 0.25], None)
 }
 
@@ -42,7 +42,7 @@ fn the_exported_file_is_up_to_date() {
 #[test]
 fn a_library_changes_values_with_lists() {
     let rust = answer();
-    assert_eq!((rust.rows[1][4], rust.best.as_ref().unwrap().name, rust.seen), (8.75, "three", 10));
+    assert_eq!((rust.rows[1][4], &rust.best.as_ref().unwrap().name[..], rust.seen), (8.75, "three", 10));
     rows::plug::take(&build("same", SOURCE, &NAMES)).unwrap();
     assert_eq!(answer(), rust);
     assert_eq!((*rows::STEP(), rows::TABLE().clone()), (0.5, vec![1.0, 0.5, 0.25]));

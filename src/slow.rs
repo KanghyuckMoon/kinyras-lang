@@ -125,7 +125,7 @@ pub fn given(f: &Func, e: &E) -> Option<Vec<E>> {
     });
     let outer = |e: &E| e.root().is_some_and(|i| !own.contains(&i));
     crate::check::walk(e, &mut |s| if let S::Set(a, _) = s { bad |= outer(a) });
-    crate::check::each(e, &mut |e| if let K::Mut(a) | K::Push(a, _) | K::Append(a, _) | K::Truncate(a, _) | K::Reverse(a) | K::SortBy(a, _) | K::Rand(a) = &e.k { bad |= outer(a) });
+    crate::check::each(e, &mut |e| if let Some(a) = e.changed() { bad |= outer(a) });
     if bad {
         return None;
     }
@@ -196,6 +196,12 @@ pub extern "C" fn seen(s: *const Spot, given: *const *const u8) {
 unsafe fn feed(h: &mut Xxh3, t: &Type, w: &World, p: *const u8, u: &Use) {
     unsafe {
         match t {
+            Type::Str => {
+                let s = rt::text(p);
+                h.update(&s.len().to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Type::Map(..) => feed(h, &Type::List(Box::new(t.pair())), w, p, u),
             Type::List(e) => {
                 let x = p.cast::<List>().read_unaligned();
                 let (n, s) = (x.len as usize, size(e, &w.shapes));

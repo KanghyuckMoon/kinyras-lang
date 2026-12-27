@@ -166,6 +166,8 @@ impl Loaded {
                 let what = match s.why {
                     Why::Index => format!("read item {a} of a list of {b}"),
                     Why::Slice => format!("the slice ends do not fit: {a}, {b}"),
+                    Why::Cut => format!("the slice {a}..{b} cuts a character in two"),
+                    Why::Key => "there is no such key in the map".into(),
                     Why::Empty => "took the value out of None".into(),
                     Why::Zero => "divided by 0".into(),
                     Why::Must(..) => String::new(),

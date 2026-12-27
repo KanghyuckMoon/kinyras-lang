@@ -14,6 +14,12 @@ pub enum Ty {
     F32,
     F64,
     Str,
+    /// A `char`: a string of one character
+    Char,
+    Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
+    /// `Result`: the answer and the reason
+    Res(Box<Ty>, Box<Ty>),
     /// Two or three `f32`. The struct it is in Rust, if it is one
     Vec(Option<Id>, usize),
     List(Box<Ty>),
@@ -34,6 +40,8 @@ impl Ty {
             Ty::Unknown => false,
             Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => t.known(),
             Ty::Tuple(v) => v.iter().all(Ty::known),
+            Ty::Set(k) => k.known(),
+            Ty::Map(a, b) | Ty::Res(a, b) => a.known() && b.known(),
             _ => true,
         }
     }
@@ -78,6 +86,8 @@ impl Ty {
             }
             Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => t.missing(out),
             Ty::Tuple(v) => v.iter().for_each(|t| t.missing(out)),
+            Ty::Set(k) => k.missing(out),
+            Ty::Map(a, b) | Ty::Res(a, b) => [a, b].into_iter().for_each(|t| t.missing(out)),
             Ty::Fn(v, r) => v.iter().chain([&**r]).for_each(|t| t.missing(out)),
             _ => {}
         }
@@ -94,7 +104,8 @@ impl Ty {
                 *self = o.clone();
                 true
             }
-            (Ty::List(a), Ty::List(b)) | (Ty::Opt(a), Ty::Opt(b)) => a.learn(b),
+            (Ty::List(a), Ty::List(b)) | (Ty::Opt(a), Ty::Opt(b)) | (Ty::Set(a), Ty::Set(b)) => a.learn(b),
+            (Ty::Map(a, b), Ty::Map(c, d)) | (Ty::Res(a, b), Ty::Res(c, d)) => a.learn(c) | b.learn(d),
             (Ty::Arr(a, n), Ty::Arr(b, m)) if n == m => a.learn(b),
             (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => a.iter_mut().zip(b).fold(false, |g, (a, b)| a.learn(b) | g),
             _ => false,
@@ -103,7 +114,7 @@ impl Ty {
 }
 
 pub const INTS: &[&str] = &["usize", "u64", "u32", "i32", "i64", "isize", "u8", "u16"];
-const MAPS: &[&str] = &["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "BinaryHeap", "IndexMap", "FxHashMap", "FxHashSet"];
+const QUEUES: &[&str] = &["VecDeque", "BinaryHeap", "IndexMap"];
 const THREADS: &[&str] = &["Mutex", "RwLock", "Arc", "OnceLock", "LazyLock", "Condvar", "AtomicU64", "AtomicU32", "AtomicUsize", "AtomicBool"];
 const FILES: &[&str] = &["File", "PathBuf", "Path", "Instant", "Duration", "SystemTime", "Command"];
 const POINTERS: &[&str] = &["Box", "Rc", "RefCell", "Cell", "Cow", "PhantomData"];
@@ -125,6 +136,8 @@ pub struct Types<'a> {
     pub w: &'a World,
     vecs: RefCell<HashMap<Id, Option<usize>>>,
     gaps: RefCell<HashMap<Id, BTreeSet<String>>>,
+    /// Which shapes files can hold
+    pub datas: RefCell<HashMap<Id, bool>>,
     pub sigs: RefCell<HashMap<Id, std::rc::Rc<Sig>>>,
 }
 
@@ -134,7 +147,7 @@ pub fn segments(p: &syn::Path) -> Vec<String> {
 
 impl<'a> Types<'a> {
     pub fn new(w: &'a World) -> Types<'a> {
-        Types { w, vecs: Default::default(), gaps: Default::default(), sigs: Default::default() }
+        Types { w, vecs: Default::default(), gaps: Default::default(), datas: Default::default(), sigs: Default::default() }
     }
 
     /// A struct of `x, y` or `x, y, z`, all `f32`, is a v2 or a v3
@@ -257,10 +270,9 @@ impl<'a> Types<'a> {
                 "f64" => return Ty::F64,
                 "str" | "String" => return Ty::Str,
                 "i8" | "i16" | "u128" | "i128" => return no("integers of 8, 16 and 128 bits with a sign"),
-                "char" => return no("text"),
+                "char" => return Ty::Char,
                 "Vec" => return Ty::List(Box::new(arg(0).unwrap_or(Ty::Unknown))),
                 "Option" => return Ty::Opt(Box::new(arg(0).unwrap_or(Ty::Unknown))),
-                "Result" => return no("errors"),
                 "Self" => return me.map_or(no("traits"), |t| self.deep(at, None, t, deep + 1)),
                 _ => {}
             }
@@ -272,22 +284,58 @@ impl<'a> Types<'a> {
             let i = &self.w.items[id];
             return match &i.what {
                 What::Alias(a) if a.generics.params.is_empty() => self.deep(&i.at, None, &a.ty, deep + 1),
+                // `type Result<T> = std::result::Result<T, Why>`
+                What::Alias(a) if n == "Result" => match (arg(0), &*a.ty) {
+                    (Some(t), syn::Type::Path(q)) => match &q.path.segments.last().unwrap().arguments {
+                        syn::PathArguments::AngleBracketed(v) => match v.args.iter().nth(1) {
+                            Some(syn::GenericArgument::Type(e)) => Ty::Res(Box::new(t), Box::new(self.reason(&i.at, None, e, deep))),
+                            _ => no("generics"),
+                        },
+                        _ => no("generics"),
+                    },
+                    _ => no("generics"),
+                },
                 What::Alias(_) => no("generics"),
                 What::Struct(_) | What::Enum(_) => self.named(id),
                 _ => no("traits"),
             };
         }
+        // an error of a library is what it says
+        let from = if p.segments.len() > 1 { p.segments[0].ident.to_string() } else { String::new() };
         match n.as_str() {
-            _ if MAPS.contains(&n.as_str()) => no("maps"),
+            "Error" if ["serde_json", "toml", "anyhow"].contains(&from.as_str()) => Ty::Str,
+            "ParseIntError" | "ParseFloatError" | "ParseBoolError" => Ty::Str,
+            "HashMap" | "BTreeMap" | "FxHashMap" => Ty::Map(Box::new(arg(0).unwrap_or(Ty::Unknown)), Box::new(arg(1).unwrap_or(Ty::Unknown))),
+            "HashSet" | "BTreeSet" | "FxHashSet" => Ty::Set(Box::new(arg(0).unwrap_or(Ty::Unknown))),
+            _ if QUEUES.contains(&n.as_str()) => no("queues"),
             _ if THREADS.contains(&n.as_str()) => no("threads and shared state"),
             _ if FILES.contains(&n.as_str()) => no("files, processes, time"),
             _ if POINTERS.contains(&n.as_str()) => no("Box, Rc, Cell"),
-            "Result" => no("errors"),
+            "Result" if p.segments.len() > 1 && ["io", "fmt"].contains(&p.segments[p.segments.len() - 2].ident.to_string().as_str()) => no("files, processes, time"),
+            "Result" => {
+                let e = match &last.arguments {
+                    syn::PathArguments::AngleBracketed(a) => a.args.iter().filter_map(|a| if let syn::GenericArgument::Type(t) = a { Some(self.reason(at, me, t, deep)) } else { None }).nth(1),
+                    _ => None,
+                };
+                Ty::Res(Box::new(arg(0).unwrap_or(Ty::Unknown)), Box::new(e.unwrap_or(Ty::Str)))
+            }
             "Vec" => Ty::List(Box::new(arg(0).unwrap_or(Ty::Unknown))),
             "Option" => Ty::Opt(Box::new(arg(0).unwrap_or(Ty::Unknown))),
             _ if n.len() <= 2 => no("generics"),
             _ => no("types of outside crates"),
         }
+    }
+
+    /// The type of a reason. An error of `anyhow` and a boxed one are their text
+    fn reason(&self, at: &Mod, me: Option<&syn::Type>, t: &syn::Type, deep: usize) -> Ty {
+        if let syn::Type::Path(p) = t {
+            let v = segments(&p.path);
+            let last = v.last().unwrap().as_str();
+            if last == "Error" && (v.len() == 1 && self.w.item(at, &v, |_| true).is_none() || v[0] == "anyhow") || last == "Box" && !matches!(&p.path.segments.last().unwrap().arguments, syn::PathArguments::AngleBracketed(a) if matches!(a.args.first(), Some(syn::GenericArgument::Type(syn::Type::Path(_))))) {
+                return Ty::Str;
+            }
+        }
+        self.deep(at, me, t, deep + 1)
     }
 
     /// The missing features of a shape and of everything it holds
@@ -326,6 +374,8 @@ impl<'a> Types<'a> {
             Ty::Shape(i) => self.visit(*i, seen, out),
             Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => self.inside(t, seen, out),
             Ty::Tuple(v) => v.iter().for_each(|t| self.inside(t, seen, out)),
+            Ty::Set(k) => self.inside(k, seen, out),
+            Ty::Map(a, b) | Ty::Res(a, b) => [a, b].into_iter().for_each(|t| self.inside(t, seen, out)),
             Ty::Fn(..) => {
                 out.insert("closures that are kept".into());
             }
@@ -370,6 +420,8 @@ impl<'a> Types<'a> {
             }
             Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => self.shapes(t, out),
             Ty::Tuple(v) => v.iter().for_each(|t| self.shapes(t, out)),
+            Ty::Set(k) => self.shapes(k, out),
+            Ty::Map(a, b) | Ty::Res(a, b) => [a, b].into_iter().for_each(|t| self.shapes(t, out)),
             _ => {}
         }
     }

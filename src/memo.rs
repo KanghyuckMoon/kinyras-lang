@@ -255,7 +255,7 @@ impl Memo {
                 Type::Unit | Type::Never => true,
                 Type::Bool => { o.push(u8::from(p.read() != 0)); true }
                 Type::Str => {
-                    let s = rt::text(p.cast::<i64>().read_unaligned());
+                    let s = rt::text(p);
                     o.extend((s.len() as u32).to_le_bytes());
                     o.extend(s.as_bytes());
                     true
@@ -264,6 +264,7 @@ impl Memo {
                     o.extend_from_slice(std::slice::from_raw_parts(p, size(t, &w.shapes)));
                     true
                 }
+                Type::Map(..) => self.write(&Type::List(Box::new(t.pair())), w, p, o),
                 Type::List(e) => {
                     let x = p.cast::<List>().read_unaligned();
                     let (n, s) = (x.len as usize, size(e, &w.shapes));
@@ -346,12 +347,13 @@ impl Memo {
                 Type::Bool => p.cast::<u32>().write_unaligned(u32::from(take(from, 1)?[0])),
                 Type::Str => {
                     let n = u32::from_le_bytes(take(from, 4)?.try_into().unwrap());
-                    p.cast::<i64>().write_unaligned(rt::word(std::str::from_utf8(take(from, n as usize)?).ok()?));
+                    rt::put_text(std::str::from_utf8(take(from, n as usize)?).ok()?, p);
                 }
                 Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3 => {
                     let b = take(from, size(t, &w.shapes))?;
                     std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
                 }
+                Type::Map(..) => self.read(&Type::List(Box::new(t.pair())), w, from, p)?,
                 Type::List(e) => {
                     let n = u64::from_le_bytes(take(from, 8)?.try_into().unwrap());
                     let (n, apart) = ((n & !APART) as usize, n & APART != 0);
@@ -663,6 +665,7 @@ fn has_opaque(t: &Type, w: &World) -> bool {
     match t {
         Type::List(t) | Type::Opt(t) | Type::Array(t, _) => has_opaque(t, w),
         Type::Tuple(v) => v.iter().any(|t| has_opaque(t, w)),
+        Type::Map(_, v) => has_opaque(v, w),
         Type::Shape(i) => opaque(*i, w) || w.shapes[*i].fields.iter().any(|f| has_opaque(&f.1, w)),
         _ => false,
     }
@@ -713,6 +716,7 @@ fn ids(t: &Type, w: &World, p: *const u8, f: &mut dyn FnMut(usize, *mut i64)) {
                 let x = p.cast::<List>().read_unaligned();
                 (0..x.len as usize).for_each(|i| ids(e, w, x.ptr.add(i * size(e, &w.shapes)), f));
             }
+            Type::Map(..) => if has_opaque(t, w) { ids(&Type::List(Box::new(t.pair())), w, p, f) },
             Type::Array(e, n) => (0..*n).for_each(|i| ids(e, w, p.add(i * size(e, &w.shapes)), f)),
             Type::Opt(e) => if p.read() != 0 { ids(e, w, p.add(4), f) },
             Type::Tuple(v) => {

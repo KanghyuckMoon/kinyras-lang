@@ -14,12 +14,24 @@ pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X
         if n == "into" {
             return match want {
                 Some(w) if (a.t.float() || a.t.int()) && (w.float() || w.int()) => t.convert(a, &w.clone(), s),
+                Some(Ty::Str) if matches!(a.t, Ty::Str | Ty::Char) => X { t: Ty::Str, ..a },
+                None if a.t == Ty::Str => a,
                 Some(w) if *w == a.t || matches!((w, &a.t), (Ty::Vec(..), Ty::Vec(..))) => X { t: w.clone(), ..a },
                 _ => t.own("into another type", s),
             };
         }
-        if n == "to_string" && a.t != Ty::Str {
-            return t.gap("text", s);
+        if n == "to_string" {
+            return match &a.t {
+                Ty::Str | Ty::Char => X { t: Ty::Str, ..a },
+                Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool => {
+                    let a = t.tell(a);
+                    X::new(format!("to_string({})", a.s), Ty::Str)
+                }
+                Ty::Unknown if !t.last => X::new("?", Ty::Str),
+                Ty::Shape(_) => t.gap("traits", s),
+                Ty::No(f) => t.gap(&f.clone(), s),
+                _ => t.own("to_string of this", s),
+            };
         }
         if n == "as_mut" || n == "as_mut_slice" {
             t.lang("places kept in a value (&mut)", s);
@@ -108,12 +120,9 @@ pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X
                 t.own(format!("{n} of a vector"), s)
             }
         },
-        Ty::Str => {
-            if n == "is_empty" {
-                return X { s: format!("{} == \"\"", a.at(6)), t: Ty::Bool, p: 5 };
-            }
-            t.gap("text", s)
-        }
+        Ty::Str | Ty::Char => t.str_method(m, a, &n, want),
+        Ty::Map(..) | Ty::Set(_) => t.map_method(m, a, &n),
+        Ty::Res(..) => t.res_method(m, a, &n, want),
         Ty::Unknown => {
             m.args.iter().for_each(|e| {
                 if !matches!(e, syn::Expr::Closure(_)) {
@@ -133,6 +142,11 @@ pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X
     }
 }
 
+/// The type in `::<..>`
+pub fn turbo(t: &Tx, a: &syn::PathArguments) -> Option<Ty> {
+    let syn::PathArguments::AngleBracketed(a) = a else { return None };
+    a.args.iter().find_map(|a| if let syn::GenericArgument::Type(x) = a { Some(t.ts.ty(&t.at, t.me.as_ref(), x)) } else { None })
+}
 fn m_item(t: &Ty) -> Ty {
     t.item().cloned().unwrap_or(Ty::Unknown)
 }
@@ -336,6 +350,14 @@ fn list(t: &mut Tx, m: &syn::ExprMethodCall, a: X, i: Ty, n: &str, want: Option<
                 x
             };
             t.scope.pop();
+            let words = |t: &Ty| matches!(t, Ty::Str | Ty::Char | Ty::Bool) || t.int();
+            if words(&g.t) && !g.t.int() || matches!(&g.t, Ty::Tuple(v) if v.iter().all(words)) {
+                if turned {
+                    return t.own("sorting backwards by text", s);
+                }
+                let body = if pre.is_empty() { g.s } else { format!("{{\n{}\n{}\n}}", pre.join("\n"), g.s) };
+                return X::new(format!("sort_by(&mut {p}, |{k}| {body})"), Ty::Unit);
+            }
             if !(g.t.int() || g.t.float()) {
                 if t.last {
                     return t.gap("sorting by more than one key", s);
@@ -353,7 +375,7 @@ fn list(t: &mut Tx, m: &syn::ExprMethodCall, a: X, i: Ty, n: &str, want: Option<
                 let ty = t.say(&i);
                 return X::new(format!("{{ var {x}: {ty} = []; for {y} in {} {{ append(&mut {x}, {y}); }} {x} }}", a.s), i);
             }
-            t.gap("text", s)
+            X::new(format!("join({}, \"\")", a.s), Ty::Str)
         }
         "copy_from_slice" | "clone_from_slice" => {
             if matches!(&*m.receiver, syn::Expr::Index(_)) {
@@ -376,7 +398,10 @@ fn list(t: &mut Tx, m: &syn::ExprMethodCall, a: X, i: Ty, n: &str, want: Option<
             let _ = want;
             t.own("partition_point", s)
         }
-        "join" => t.gap("text", s),
+        "join" if matches!(i, Ty::Str | Ty::Char) || !t.last => {
+            let by = t.e(arg(0), Some(&Ty::Str)).s;
+            X::new(format!("join({}, {by})", a.s), Ty::Str)
+        }
         "try_into" => t.gap("fixed arrays", s),
         _ => t.own(format!("{n} of a list"), s),
     }
@@ -481,7 +506,7 @@ fn option(t: &mut Tx, m: &syn::ExprMethodCall, a: X, i: Ty, n: &str, want: Optio
             t.scope.pop();
             wrap(pre, X::new(format!("if is_some({}) {{ {} }} else {{\n{}{}\n}}", v.s, v.s, lines(&p2), x.s), v.t))
         }
-        "ok_or" | "ok_or_else" => t.gap("errors", s),
+        "ok_or" | "ok_or_else" | "context" | "with_context" => t.ok_or(m, a, n, i, want),
         "take" => {
             let p = place(t, &m.receiver, &a.t);
             let k = t.new_name();

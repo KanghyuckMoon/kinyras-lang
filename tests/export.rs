@@ -88,7 +88,7 @@ check moved { must len(rows(5)) == 5 && len(rows(2)) == 2; }
 
 #[test]
 fn exported_checks_pass_with_overflow_checks_on() {
-    let mut files = run::sources(&["tests/ok/lang.kin".into(), "tests/ok/choice.kin".into(), "tests/ok/small.kin".into()]).unwrap();
+    let mut files = run::sources(&["tests/ok/lang.kin".into(), "tests/ok/choice.kin".into(), "tests/ok/small.kin".into(), "tests/ok/text.kin".into(), "tests/ok/map.kin".into(), "tests/ok/error.kin".into()]).unwrap();
     files.push(run::Source { name: "more.kin".into(), text: MORE.into() });
     let text = rust_out::export(&run::parse(&files).unwrap(), true, false);
     assert!(!text.contains("super::outside"), "nothing outside is used here");
@@ -101,8 +101,95 @@ fn exported_checks_pass_with_overflow_checks_on() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let ran = Command::new(&exe).output().unwrap();
     let said = String::from_utf8_lossy(&ran.stdout);
-    assert!(ran.status.success() && said.contains("22 passed"), "{said}");
+    assert!(ran.status.success() && said.contains("37 passed"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every way of writing a value in a string, and every built-in value for strings on odd input: the machine code's answers are put into the exported file as a test
+#[test]
+fn strings_are_the_same_in_both() {
+    let mut lines = Vec::new();
+    let ways = ["", "5", "05", "<7", ">7", "^7", "*^9", "+", "+08", "é<4", ".0", ".2", "9.3", "+.1", "<9.1", "09.2"];
+    for v in ["0", "-7", "9223372036854775807", "u8(200)", "i32(-5)", "u32(4000000000)", "u16(9)", "0.1", "-0.0", "2.5", "1e20", "3.5e-9", "1.0 / 0.0", "0.0 / z", "f64(0.1)", "f64(1e300) * 10.0", "\"\"", "\"héé\"", "\"a\\n\\t\\\\\\\"\\u{1}\"", "true"] {
+        for w in ways {
+            // whole numbers have no digits after the point, and a text is not signed
+            let number = v.starts_with(|c: char| c.is_ascii_digit() || c == '-') || v.starts_with('f');
+            if !w.contains('+') || number {
+                lines.push(format!("format!(\"{{:{w}}}|{{:{w}?}}\", {v}, {v})"));
+            }
+        }
+    }
+    for v in ["0", "-7", "255", "u8(200)", "i32(-5)", "u16(9)"] {
+        lines.extend(["x", "X", "b", "o", "#x", "#010b", "8x", "<6o|"].iter().filter(|w| !w.ends_with('|')).map(|w| format!("format!(\"{{:{w}}}\", {v})")));
+    }
+    for v in ["1500.0", "0.00012", "f64(1e-300)", "-0.0", "123456789"] {
+        lines.extend(["e", "E", ".2e", "12e"].iter().map(|w| format!("format!(\"{{:{w}}}\", {v})")));
+    }
+    let odd = ["", " ", "a", "a b", " a\\t b\\r\\n c\\n", "é,ß,,Ǆ", "0", "-12", "+7", "1e3", "inf", "nan", ".5", "99999999999999999999", "true", "a=b=c", "ẞΣς", "\\u{3000}x\\u{3000}"];
+    for x in odd {
+        let x = format!("\"{x}\"");
+        for f in ["trim", "trim_start", "trim_end", "to_lowercase", "to_uppercase", "to_ascii_lowercase", "to_ascii_uppercase"] {
+            lines.push(format!("{f}({x})"));
+        }
+        for f in ["split_whitespace", "lines", "chars", "bytes", "code", "is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace", "is_uppercase", "is_lowercase", "is_ascii_punctuation", "is_ascii_hexdigit"] {
+            lines.push(format!("format!(\"{{:?}}\", {f}({x}))"));
+        }
+        for y in odd {
+            let y = format!("\"{y}\"");
+            for f in ["starts_with", "ends_with", "contains", "find", "rfind", "split", "split_once", "rsplit_once", "strip_prefix", "strip_suffix"] {
+                lines.push(format!("format!(\"{{:?}}\", {f}({x}, {y}))"));
+            }
+            lines.push(format!("format!(\"{{}} {{}} {{}}\", {x} < {y}, {x} == {y}, replace({x}, {y}, \"-\"))"));
+        }
+        lines.push(format!("{{ let a: int! = parse({x}); let b: f32! = parse({x}); let c: f64! = parse({x}); let d: u8! = parse({x}); let e: bool! = parse({x}); let f: i32! = parse({x}); format!(\"{{a:?}} {{b:?}} {{c:?}} {{d:?}} {{e:?}} {{f:?}}\") }}"));
+    }
+    let text: String = lines.chunks(100).enumerate().map(|(i, v)| format!("value part{i}(z: f32) -> [str] {{ [{}] }}\n", v.join(",\n"))).collect();
+    let l = run::load(vec![run::Source { name: "a.kin".into(), text }], &[]).unwrap();
+    let mut out = rust_out::export(&l.program, false, false) + "#[test] fn same() {\n";
+    for i in 0..lines.len().div_ceil(100) {
+        let k = l.program.index[&format!("part{i}")];
+        let t = l.program.funcs[k].ret.clone();
+        let serde_json::Value::Array(got) = l.call(k, vec![0.0.into()], move |p| unsafe { kinyras::data::to_json(&t, kinyras::rt::world(), p) }).unwrap() else { panic!() };
+        out += &format!("for (k, (a, b)) in part{i}(0.0).iter().zip({got:?}.map(|x: &str| x)).enumerate() {{ assert_eq!(a, b, \"line {{}}\", {i} * 100 + k); }}\n", got = got.iter().map(|x| x.as_str().unwrap()).collect::<Vec<_>>());
+    }
+    let dir = std::env::temp_dir().join(format!("kin-strings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("out.rs"), dir.join(format!("out{}", std::env::consts::EXE_SUFFIX)));
+    std::fs::write(&src, out + "}\n").unwrap();
+    let made = Command::new("rustc").args(["--test", "--edition", "2024", "-o"]).args([&exe, &src]).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let ran = Command::new(&exe).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strings_maps_and_failures_are_looked_at_before_they_run() {
+    for (body, code, say) in [
+        ("let m: map<f32, int> = map(); 0", "K053", "bits(x)"),
+        ("let m = set([[1], [2]]); 0", "K053", "cannot be a key"),
+        ("let m = map(); 0", "K032", "map()"),
+        ("let m: map<str, int> = map(); m[1]", "K030", "expected str"),
+        ("let m: map<str, int> = map(); m[\"a\"] = 1; 0", "K037", "var m"),
+        ("var m = map([(1, 2)]); for mut x in m { } 0", "K037", "m[k] = "),
+        ("len(format!(\"{}\"))", "K054", ""),
+        ("len(format!(\"{}\", 1, 2))", "K054", "not shown"),
+        ("len(format!(\"{x}\"))", "K006", "`x`"),
+        ("len(format!(\"{\"))", "K054", "not closed"),
+        ("len(format!(\"{:x}\", 1.5))", "K054", ""),
+        ("len(format!(\"{}\", [1]))", "K054", "{:?}"),
+        ("let x: int = parse(\"1\"); x", "K0", "parse"),
+        ("let x: int! = parse(\"1\"); x ?? 0", "K030", "ok(x) ?? "),
+        ("let x: int! = parse(\"1\"); x?", "K052", "T!"),
+        ("let c: str = 'ab'; 0", "K", "\""),
+        ("\"a\" + 1; 0", "K030", "format!"),
+        ("let s = String::new(); 0", "K006", "\"\" for a string"),
+        ("let s = \"abc\"; s[0]; 0", "K0", "s["),
+    ] {
+        let text = format!("value f(n: int) -> int {{ {body} }}");
+        let e = run::parse(&[run::Source { name: "a.kin".into(), text }]).err().unwrap_or_else(|| panic!("{body} was accepted"));
+        assert!(e.contains(code) && e.contains(say), "{body}: {e}");
+    }
 }
 
 #[test]
@@ -215,6 +302,7 @@ fn plain_rust_gives_the_same_answers_and_reads_well() {
     let picture = plain("picture", &["examples/terrain.kin", "examples/picture.kin"], "");
     let tour = plain("tour", &["examples/tour.kin"], "");
     plain("lang", &["tests/ok/lang.kin", "tests/ok/choice.kin", "tests/ok/small.kin"], MORE);
+    plain("words", &["tests/ok/text.kin", "tests/ok/map.kin", "tests/ok/error.kin"], "");
     let order = plain("order", &[], ORDER);
     for (text, part) in [
         (&terrain, "/// Material slides down wherever the slope is steeper than `talus`\npub fn eroded("),

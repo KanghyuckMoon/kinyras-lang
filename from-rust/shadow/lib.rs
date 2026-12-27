@@ -7,6 +7,7 @@ pub mod kin;
 #[path = "doors.rs"]
 mod doors;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -96,7 +97,23 @@ impl Kin for f32 { fn of(v: &V) -> Self { let V::F(i) = v else { panic!("door") 
 impl Kin for f64 { fn of(v: &V) -> Self { let V::D(i) = v else { panic!("door") }; f64::from_bits(*i) } fn out(&self) -> V { V::D(self.to_bits()) } }
 impl Kin for bool { fn of(v: &V) -> Self { let V::B(i) = v else { panic!("door") }; *i } fn out(&self) -> V { V::B(*self) } }
 impl Kin for () { fn of(v: &V) -> Self {} fn out(&self) -> V { V::Unit } }
-impl Kin for &'static str { fn of(v: &V) -> Self { let V::S(i) = v else { panic!("door") }; i.clone().leak() } fn out(&self) -> V { V::S(self.to_string()) } }
+impl Kin for String { fn of(v: &V) -> Self { let V::S(i) = v else { panic!("door") }; i.clone() } fn out(&self) -> V { V::S(self.clone()) } }
+impl Val for char { fn to(&self) -> V { V::S(self.to_string()) } }
+macro_rules! said { ($($t:ty)*) => { $( impl Val for $t { fn to(&self) -> V { V::S(self.to_string()) } } )* } }
+said!(std::num::ParseIntError std::num::ParseFloatError std::str::ParseBoolError);
+// an error of `anyhow` and those of serde. come with the crates that the program uses
+impl Val for Box<dyn std::error::Error> { fn to(&self) -> V { V::S(self.to_string()) } }
+impl Val for Box<dyn std::error::Error + Send + Sync> { fn to(&self) -> V { V::S(self.to_string()) } }
+//@errors
+impl<T: Val, E: Val> Val for Result<T, E> { fn to(&self) -> V { match self { Ok(x) => V::C(0, vec![x.to()]), Err(x) => V::C(1, vec![x.to()]) } } fn weight(&self) -> usize { self.as_ref().map_or(1, |x| x.weight()) } }
+impl<T: Kin, E: Kin> Kin for Result<T, E> { fn of(v: &V) -> Self { match v { V::C(0, x) => Ok(T::of(&x[0])), V::C(1, x) => Err(E::of(&x[0])), _ => panic!("door") } } fn out(&self) -> V { match self { Ok(x) => V::C(0, vec![x.out()]), Err(x) => V::C(1, vec![x.out()]) } } }
+impl<K: Val, T: Val> Val for BTreeMap<K, T> { fn to(&self) -> V { V::L(self.iter().map(|x| V::L(vec![x.0.to(), x.1.to()])).collect()) } fn weight(&self) -> usize { 1 + self.iter().map(|x| x.0.weight() + x.1.weight()).sum::<usize>() } }
+impl<K: Val> Val for BTreeSet<K> { fn to(&self) -> V { V::L(self.iter().map(|x| x.to()).collect()) } fn weight(&self) -> usize { 1 + self.len() } }
+// one without an order is compared in the order of its keys
+impl<K: Val + Ord, T: Val, S> Val for HashMap<K, T, S> { fn to(&self) -> V { let mut v: Vec<_> = self.iter().collect(); v.sort_by(|a, b| a.0.cmp(b.0)); V::L(v.iter().map(|x| V::L(vec![x.0.to(), x.1.to()])).collect()) } fn weight(&self) -> usize { 1 + self.iter().map(|x| x.0.weight() + x.1.weight()).sum::<usize>() } }
+impl<K: Val + Ord, S> Val for HashSet<K, S> { fn to(&self) -> V { let mut v: Vec<_> = self.iter().collect(); v.sort(); V::L(v.iter().map(|x| x.to()).collect()) } fn weight(&self) -> usize { 1 + self.len() } }
+impl<K: Kin + Ord, T: Kin> Kin for BTreeMap<K, T> { fn of(v: &V) -> Self { let v: Vec<(K, T)> = Kin::of(v); v.into_iter().collect() } fn out(&self) -> V { V::L(self.iter().map(|x| V::L(vec![x.0.out(), x.1.out()])).collect()) } }
+impl<K: Kin + Ord> Kin for BTreeSet<K> { fn of(v: &V) -> Self { let v: Vec<K> = Kin::of(v); v.into_iter().collect() } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
 impl<T: Kin> Kin for Vec<T> { fn of(v: &V) -> Self { let V::L(i) = v else { panic!("door") }; i.iter().map(T::of).collect() } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
 impl<T: Kin, const N: usize> Kin for [T; N] { fn of(v: &V) -> Self { let v: Vec<T> = Kin::of(v); v.try_into().ok().expect("door") } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
 impl<T: Kin> Kin for Option<T> { fn of(v: &V) -> Self { match v { V::None => None, V::Some(x) => Some(T::of(x)), _ => panic!("door") } } fn out(&self) -> V { self.as_ref().map_or(V::None, |x| V::Some(Box::new(x.out()))) } }

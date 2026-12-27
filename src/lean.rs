@@ -240,10 +240,7 @@ pub fn lean(f: &Func, all_funcs: &[Func]) -> Lean {
         let mut change = |e: &E| if let Some(i) = e.root() {
             fine &= i != n.id && Some(bottom(&under, i)) != from;
         };
-        n.each(&mut |e| match &e.k {
-            K::Mut(a) | K::Push(a, _) | K::Append(a, _) | K::Truncate(a, _) | K::Reverse(a) | K::SortBy(a, _) | K::Rand(a) => change(a),
-            _ => {}
-        });
+        n.each(&mut |e| e.changed().into_iter().for_each(&mut change));
         let mut line = |s: &S| match s {
             S::Set(a, _) => change(a),
             S::Let(i, e) if f.locals[*i].alias == Some(true) => change(e),
