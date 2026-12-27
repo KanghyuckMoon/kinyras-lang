@@ -171,7 +171,7 @@ What it costs:
 ## What is missing
 
 - Recursion, generics, methods of your own, and modules
-- Reading files, the network, graphics, windows: only numbers in, numbers out. Anything else has to come from a
+- Reading files, the network, graphics, windows: values in, values out (JSON and TOML text can be read and written). The rest has to come from a
   host program written in Rust
 - Compute on the GPU by itself. Formulas can be exported to Slang for a shader, but buffers, textures and the start of the work
   are written in Slang by hand
