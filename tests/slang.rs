@@ -58,10 +58,20 @@ value four(i: int) -> f32 {
     for (k, a) in enumerate(p.at) { s += length(a) * WEIGHTS[k] * far[k]; }
     s
 }
+value twist(a: [[f32; 4]; 3], z: &mut any) { for j in 0..len(z) { var s: [f32; 4] = a[j % 3]; for unroll c in 0..4 { s[c] += a[(j + 1) % 3][c] * f32(j); } z[j] = s; } }
+value blocks(x: f32) -> f32 {
+    var a: [[f32; 4]; 3] = [[x; 4]; 3];
+    a[1] = [x * 0.5, 1.0, x - 2.0, 0.25];
+    var y: [[f32; 4]; 5] = [[0.0; 4]; 5];
+    var kept: [[f32; 4]; 5] = [[0.5; 4]; 5];
+    twist(a, &mut y);
+    for j in 1..5 { kept[j] = y[j - 1]; }
+    y[4][2] + y[3][0] * kept[0][1] + kept[4][3]
+}
 value cell(i: int, part: int) -> f32 {
     let x = f32(i);
     let (v, w) = light([1.5 - x * 0.25, x - 2.5, x * 0.125], i);
-    if part == 5 { four(i) } else if part < 3 { v[part] } else if part == 3 { w } else { f32(first(i * 3) + int(x / 2.0) - i / 3) + signum(2.5 - x) + shade(paint(i)) }
+    if part == 5 { four(i) + blocks(x) } else if part < 3 { v[part] } else if part == 3 { w } else { f32(first(i * 3) + int(x / 2.0) - i / 3) + signum(2.5 - x) + shade(paint(i)) }
 }
 "#;
 
@@ -91,6 +101,19 @@ fn the_shader_owns_what_is_outside() {
     let text = "value Room { outside: int } value far(r: Room, x: f32) -> f32 { x } way far.host outside; value f(r: Room, x: f32) -> f32 { far(r, x) + 1.0 } value unused(x: f32) -> f32 { x }";
     let s = slang_out::export(&program(text), &["f"], "k_").unwrap();
     assert!(s.contains("// float k_far(k_Room") && s.contains("float k_f(k_Room") && !s.contains("struct k_Room") && !s.contains("unused"), "{s}");
+}
+
+#[test]
+fn an_array_that_is_written_whole_is_not_filled_first() {
+    let s = slang_out::export(&program(SOURCE), &["blocks"], "k_").unwrap();
+    let made = |name: &str| s.lines().find(|l| l.contains("> ") && l.contains(&format!(" {name}_"))).unwrap().contains('=');
+    assert!(!made("y") && made("kept"), "{s}");
+    assert_eq!(s.matches("[unroll]").count(), 1, "{s}");
+    // read in the loop, only partly written, or left early
+    for body in ["for j in 0..4 { y[j] = y[j] + x; }", "for j in 0..3 { y[j] = x; }", "for j in 0..4 { if x > 1.0 { break; } y[j] = x; }", "for j in 0..4 { y[j] = x; y[0] += x; }"] {
+        let s = slang_out::export(&program(&format!("value f(x: f32) -> f32 {{ var y: [f32; 4] = [0.0; 4]; {body} y[3] }}")), &["f"], "k_").unwrap();
+        assert!(!s.contains("y_1;\n    for"), "{body}: {s}");
+    }
 }
 
 #[test]

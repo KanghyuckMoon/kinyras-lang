@@ -1,0 +1,46 @@
+// JSON whose shape is not written down
+value Tool as data { name: str, more: Json = json!({}), size: Json? omit, }
+
+value doc(n: int, name: str) -> Json { json!({ "a": n, "b": [1.5, name, null, true], "c": { "d": [n, n + 1] } }) }
+value title(j: Json) -> &str { as_str(j["title"]) ?? "no title" }
+value second(j: Json) -> str! { let s: &str = ok_or(as_str(j["who"]), "no who")?; Ok(format!("{s} {}", as_int(j["n"][1]) ?? -1)) }
+value kind(j: Json) -> str {
+    match j { Json::Null => "null", Json::Bool(_) => "bool", Json::Str(_) => "str", Json::List(_) => "list", Json::Map(_) => "map", _ => "number" }
+}
+// everything the built-in values say about every part
+value about(j: Json) -> str {
+    let one = |j: Json| { format!("{:?} {:?} {:?} {:?} {:?} {} {} {} {} {}", as_str(j), as_bool(j), as_int(j), as_u64(j), as_f64(j), is_null(j), is_string(j), is_number(j), is_array(j), is_object(j)) };
+    var out = [one(j), one(j["more"]), one(j[0]), kind(j)];
+    if let Some(v) = as_array(j) { for x in v { push(&mut out, one(x)); } }
+    if let Some(m) = as_object(j) { for (k, x) in m { push(&mut out, format!("{k}: {}", one(x))); } }
+    join(out, "\n")
+}
+value told(text: str) -> str {
+    let j: Json! = read_json(text);
+    let t: Tool! = read_json(text);
+    let t = match t { Ok(t) => write_json(t) + write_json(to_json(t)), Err(w) => w };
+    match j { Ok(j) => format!("{}\n{}\n{}\n{t}", write_json(j), write_json_pretty(j), about(j)), Err(w) => format!("{w}\n{t}") }
+}
+value told_all(texts: [str]) -> [str] { [for t in texts { told(t) }] }
+
+check loose {
+    let d = doc(3, "x");
+    must write_json(d) == "{\"a\":3,\"b\":[1.5,\"x\",null,true],\"c\":{\"d\":[3,4]}}";
+    must as_int(d["c"]["d"][1]) == Some(4) && is_null(d["zz"]["d"]) && len(unwrap(as_array(d["b"]))) == 4;
+    must d == doc(3, "x") && d != doc(4, "x");
+    must title(d) == "no title" && title(json!({ "title": "t" })) == "t";
+    let j: Json! = read_json("{\"who\": \"me\", \"n\": [1, 18446744073709551615, 2.5e3]}");
+    let j = unwrap(j);
+    must write_json(j) == "{\"n\":[1,18446744073709551615,2500.0],\"who\":\"me\"}";
+    must as_f64(j["n"][1]) == Some(18446744073709551615.0) && second(j) == Ok("me -1") && second(d) == Err("no who");
+}
+check shapes_and_loose_ones {
+    let t: Tool! = read_json("{\"name\": \"a\", \"more\": [1, {\"b\": null}]}");
+    let t = unwrap(t);
+    must is_null(t.more[1]["b"]) && t.size == None;
+    let again: Tool! = from_json(to_json(t));
+    must unwrap(again) == t;
+    must to_json([1, 2]) == json!([1, 2]);
+    let wrong: Tool! = from_json(json!({ "name": 3 }));
+    must wrong != Ok(t);
+}

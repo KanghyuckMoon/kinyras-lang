@@ -28,9 +28,10 @@ The order of declarations and the names of files do not matter. All files given 
 ## Types
 
 `int` (64 bits), `u8`, `u16`, `u32`, `i32`, `f32`, `f64`, `bool`, `str`, `v2`, `v3`, `[t]` (a list), `[t; 4]` (an array), `t?` (may be
-missing), `(a, b)` (a tuple), `t!` (may have failed), `map<k, v>`, `set<k>`, shapes, and choices.
+missing), `(a, b)` (a tuple), `t!` (may have failed), `map<k, v>`, `set<k>`, `&t` (borrowed), `Json`, shapes, and choices.
 
-Nothing needs `&` for reading, lifetimes, `pub`, `use`, `as` or `mut`. Everything is a value, and passing it copies it. Some habits from
+Nothing needs `&` for reading, lifetimes, `pub`, `use`, `as` or `mut`. Everything is a value, and passing it copies it. To hold a value
+without a copy there is `&t`, see [Borrowing](#borrowing). Some habits from
 Rust are understood all the same: `xs: &[f32]`, `let mut x`, `n as f32`, `x.sqrt()` for `sqrt(x)`.
 
 **Numbers.** Convert with `f32(i)`, `f64(x)` and `int(x)` (drops the fraction). The three never mix silently. A decimal
@@ -205,6 +206,59 @@ Exported Rust derives serde's traits for these shapes, so its crate needs `serde
 messages are the same with and without a build. A Rust host can use the shapes with serde directly.
 Reading and writing is not possible in a plug or a shader.
 
+**JSON without a shape.** `Json` is a value of any kind, for a file whose shape is not known or a field that may hold anything:
+
+```kin
+value Tool as data { name: str, more: Json = json!({}), }
+value asked(name: str, n: int) -> Json { json!({ "name": name, "sizes": [n, n * 2, 0.5], "note": null }) }
+value first_size(j: Json) -> int { as_int(j["sizes"][0]) ?? 0 }
+value kind(j: Json) -> str { match j { Json::Str(s) => s, Json::List(v) => "a list", Json::Map(_) => "a map", _ => "something else" } }
+check loose {
+    let j = asked("a", 3);
+    must first_size(j) == 3 && first_size(json!(null)) == 0;
+    must kind(j["name"]) == "a" && kind(j["sizes"]) == "a list" && is_null(j["nothing"]["here"]);
+    must write_json(j) == "{\"name\":\"a\",\"note\":null,\"sizes\":[3,6,0.5]}";
+    let t: Tool! = from_json(json!({ "name": "b" }));
+    must unwrap(t) == Tool { name: "b" } && to_json(unwrap(t))["name"] == json!("b");
+}
+```
+
+- `json!(..)` writes one, with any value of the program in it. A key is a string in quotes.
+- `j["key"]` and `j[0]` give `Json::Null` where there is nothing. `as_str as_int as_u64 as_f64 as_bool as_array as_object` give `t?`,
+  `is_null is_string is_number is_array is_object` give `bool`. Or use `match`: `Null Bool Int Num Str List Map`, and `U64` for a number
+  from a file that is too large for `int`.
+- `to_json(x)` and `from_json(j)` go between a `Json` and a shape `as data`. `read_json(text)` can give a `Json` too.
+- Keys are kept in order. A part cannot be assigned to: build a new one.
+- Exported Rust takes and gives `serde_json::Value`, and for `map<str, Json>` a `serde_json::Map`.
+
+## Borrowing
+
+`&x` is `x` without a copy, and `&t` its type. A shape, a list, a map or an answer can hold it:
+
+```kin
+value Animal { name: str, legs: int, sounds: [str], }
+value Seen { who: &Animal, sounds: &[str], before: &Animal?, }
+value longest(xs: [Animal]) -> &Animal? {
+    var best: &Animal? = None;
+    for x in xs { if len(x.name) > (match best { Some(b) => len(b.name), None => 0 }) { best = Some(&x); } }
+    best
+}
+value seen(xs: [Animal]) -> [Seen] { [for (i, x) in enumerate(xs) { Seen { who: &x, sounds: &x.sounds, before: get(xs, i - 1) } }] }
+check borrowing {
+    let xs = [Animal { name: "ant", legs: 6, sounds: [] }, Animal { name: "crow", legs: 2, sounds: ["caw"] }];
+    must unwrap(longest(xs)).legs == 2;
+    let s = seen(xs);
+    must s[1].sounds[0] == "caw" && s[0].before == None && unwrap(s[1].before).name == "ant";
+}
+```
+
+- It is read like the value itself, and `clone(x)` copies it. What it leads to cannot be changed (K037).
+- There are no lifetimes to write. What borrows may not be kept longer than what it borrows from, and what is borrowed may not change
+  while the borrower is still used (K056). The message names both. Give the value a name with `let` first, or copy it.
+- Where a value or a borrowed one could be meant, write the type: `let s: &str = ..`.
+- A shape cannot lead to itself through `&t` (K042), what borrows cannot be read from a file (K051) or remembered with `kept 100` (K041).
+- Exported Rust has real references, with lifetimes where Rust needs them. Not possible in a shader.
+
 ## Loops
 
 - `for x in xs`, `for i in 0..n`, `0..=n`, `for (i, x) in enumerate(xs)`, `for (a, b) in zip(xs, ys)`, `while`.
@@ -317,6 +371,20 @@ over the same way. `rustc` then computes the items several at a time, so this is
 
 ## Working with a Rust program
 
+**Types that some Rust already has.** `as rust "path"` says that a shape or a choice is a type of the program that the exported Rust
+goes into:
+
+```
+value Row as rust "crate::table::Row" { count: int, name: str }
+value Kind as rust "other_crate::Kind" { Plain, Wide { by: int } }
+```
+
+- The exported Rust uses that type and does not define one. Its fields must be visible there, and it needs `Clone`, and `PartialEq` if compared.
+- Fields may be left out: then values of it can be read and passed on, but not made. A choice needs all its alternatives.
+- An `int` field may be any integer in Rust, such as `usize`. Only in the fields of a choice that is made here it must be `i64`.
+- Kinyras cannot see the Rust type. `rustc` tells if the two do not fit.
+- Combines with data: `value Row as data rust "crate::table::Row" { .. }`. Not possible in a plug.
+
 A Rust program loads sources with `run::load(sources, &[(name, function)])` and calls values with `Loaded::call`. See
 [examples/host.rs](../examples/host.rs).
 
@@ -401,6 +469,9 @@ front of every name. Include it in a shader, and the shader and the CPU run one 
   the bit. Everything else in the export is the same arithmetic in the same order, as far as the shader compiler keeps it.
 - `clamp` becomes the GPU's own `clamp`, one step instead of two branches. `lo` must not be above `hi`, and a value that is not a
   number comes out as one of the two ends instead of passing through.
+- `[f32; 4]` is a `float4` there.
+- `for unroll i in 0..4 { .. }` asks the shader compiler to write the rounds out one after another. It helps small inner loops and
+  can hurt around them, so measure. Everywhere else it is a plain loop.
 - A shader compiler inlines everything. An outside value that traces a ray costs its full size at every place that names it, so
   bring the branches together first and call it once. In one real shader a second place for a ray cost 18 % of the frame time.
 - See [tests/slang.rs](../tests/slang.rs).

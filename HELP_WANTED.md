@@ -18,6 +18,8 @@ Work that is ready to be picked up. Say in an issue that you are on it, so that 
   (`src/rust_out.rs`, `src/plain.rs`).
 - **`plain`: closures.** `|x| ..` is written out at every use. When all uses have the same types it could be a closure or a function.
 - **`plain`: indexes.** Turn `for i in 0..n` with `i as usize` in every line into `usize` where nothing can go below zero.
+- **Short strings in exported Rust.** Code that builds many of them can take up to about 3.5 times as long as Rust written by hand.
+  Which copies could be left out (`src/rust_out.rs`, `src/lean.rs`)?
 - **More maths for `f64`**: `powi signum fract rem_euclid` exist for `f32` only.
 - **Error messages**: find a mistake whose message sends you the wrong way, and fix the message.
 

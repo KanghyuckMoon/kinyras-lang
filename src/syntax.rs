@@ -18,6 +18,8 @@ pub enum Ty {
     Array(Box<Ty>, i64),
     /// `map<K, V>`, or `set<K>`
     Map(Box<Ty>, Option<Box<Ty>>),
+    /// `&T`: looks at something that lies elsewhere
+    Ref(Box<Ty>),
 }
 
 impl std::fmt::Display for Ty {
@@ -30,6 +32,8 @@ impl std::fmt::Display for Ty {
             Ty::Array(t, n) => write!(f, "[{t}; {n}]"),
             Ty::Map(k, Some(v)) => write!(f, "map<{k}, {v}>"),
             Ty::Map(k, None) => write!(f, "set<{k}>"),
+            Ty::Ref(t) if matches!(**t, Ty::Opt(_)) => write!(f, "&({t})"),
+            Ty::Ref(t) => write!(f, "&{t}"),
         }
     }
 }
@@ -114,6 +118,8 @@ pub enum Kind {
     Zero,
     Block(Block),
     Mut(Box<Expr>),
+    /// `&x`, where it could be told from `x`: an argument and a side of an operator never keep it
+    Ref(Box<Expr>),
     Lambda(Vec<String>, Box<Expr>),
     As(Box<Expr>, Ty),
     /// `e?`: the answer, or leaves the value with the reason why there is none
@@ -167,6 +173,8 @@ pub enum Pat {
 pub struct Loop {
     /// `for par`: the items may be computed at the same time
     pub par: bool,
+    /// `for unroll`: a shader writes the rounds out one after another
+    pub unroll: bool,
     pub pat: Pat,
     pub inout: bool,
     pub over: Over,
@@ -229,6 +237,8 @@ pub struct Decl {
     pub what: What,
     /// `as data`, only for shapes and choices
     pub data: Option<InFile>,
+    /// `as rust "path"`: exported Rust uses this type of another crate instead of defining one
+    pub rust: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -311,7 +321,7 @@ pub fn is_tried(name: &str) -> bool {
 /// `T!` as a choice: `Ok(T)` or `Err(E)`
 pub fn tried(pos: Pos, t: Ty, e: Ty) -> Decl {
     let one = |n: &str, t| (n.to_string(), true, vec![("0".to_string(), t)]);
-    Decl { pos, name: tried_name(&t.to_string(), &e.to_string()), what: What::Choice(vec![one("Ok", t), one("Err", e)]), data: None }
+    Decl { pos, name: tried_name(&t.to_string(), &e.to_string()), what: What::Choice(vec![one("Ok", t), one("Err", e)]), data: None, rust: None }
 }
 
 pub fn read(file: u16, src: &str) -> R<Vec<Decl>> {
@@ -509,6 +519,7 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> R<Ty> {
+        let borrows = self.sym("&");
         let mut t = if self.sym("[") {
             let t = self.ty()?;
             // [f32; 3] is v3, [f32; 2] is v2
@@ -528,14 +539,16 @@ impl Parser {
             }
         } else if self.sym("(") {
             let mut v = Vec::new();
+            let mut one = false;
             while !self.sym(")") {
                 v.push(self.ty()?);
                 if !self.sym(",") {
                     self.need(")", "at the end of the tuple type")?;
+                    one = v.len() == 1;
                     break;
                 }
             }
-            Ty::Tuple(v)
+            if one { v.remove(0) } else { Ty::Tuple(v) }
         } else {
             let n = self.id("a type")?;
             match n.as_str() {
@@ -567,6 +580,10 @@ impl Parser {
                 _ => Ty::Name(n),
             }
         };
+        // `&T?` is `(&T)?`, as `Option<&T>` in Rust. A number is as cheap as the way to it
+        if borrows && !matches!(&t, Ty::Ref(_)) && !matches!(&t, Ty::Name(n) if ["bool", "int", "u8", "u16", "u32", "i32", "f32", "f64", "v2", "v3"].contains(&n.as_str())) {
+            t = Ty::Ref(Box::new(t));
+        }
         loop {
             if self.sym("?") {
                 t = Ty::Opt(Box::new(t));
@@ -592,31 +609,46 @@ impl Parser {
         }
         self.fail("K002", format!("expected a name in quotes {place}"), "it is how a file writes it", "write it in quotes: \"name\"")
     }
-    /// `as data open names "snake_case" tag "kind"`
-    fn data(&mut self) -> R<Option<InFile>> {
+    /// `as data open names "snake_case" tag "kind"`, `as rust "path::Name"`, or both
+    fn data(&mut self) -> R<(Option<InFile>, Option<String>)> {
         if !self.kw("as") {
-            return Ok(None);
+            return Ok((None, None));
         }
-        if !self.kw("data") {
-            return self.fail("K002", "expected `data` after `as`", "a shape that files hold is written `value Name as data { .. }`", "write data");
-        }
-        let mut d = InFile::default();
+        let (mut d, mut rust) = (None::<InFile>, None);
         loop {
-            if self.kw("open") {
-                d.open = true;
-            } else if self.kw("names") {
-                let n = self.text("after `names`")?;
-                if !NAMES.contains(&n.as_str()) {
+            if self.kw("data") {
+                d = Some(InFile::default());
+            } else if self.kw("rust") {
+                let path = self.text("after `rust`")?;
+                let name = |x: &str| x.starts_with(|c: char| c.is_alphabetic() || c == '_') && x.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if !path.contains("::") || !path.split("::").all(name) {
                     self.i -= 1;
-                    return self.fail("K002", format!("`{n}` is not a way to write names"), format!("the ways are: {}", NAMES.join(", ")), near(&n, &NAMES.map(String::from)).map_or("use one of these, or write one name with `as \"name\"`".into(), |y| format!("did you mean \"{y}\"?")));
+                    return self.fail("K002", format!("`{path}` is not the path of a Rust type"), "exported Rust writes `use` in front of it", "rust \"crate_name::module::Name\"");
                 }
-                d.names = Some(n);
-            } else if self.kw("tag") {
-                d.tag = Some(self.text("after `tag`")?);
+                rust = Some(path);
+            } else if let Some(d) = &mut d {
+                if self.kw("open") {
+                    d.open = true;
+                } else if self.kw("names") {
+                    let n = self.text("after `names`")?;
+                    if !NAMES.contains(&n.as_str()) {
+                        self.i -= 1;
+                        return self.fail("K002", format!("`{n}` is not a way to write names"), format!("the ways are: {}", NAMES.join(", ")), near(&n, &NAMES.map(String::from)).map_or("use one of these, or write one name with `as \"name\"`".into(), |y| format!("did you mean \"{y}\"?")));
+                    }
+                    d.names = Some(n);
+                } else if self.kw("tag") {
+                    d.tag = Some(self.text("after `tag`")?);
+                } else {
+                    break;
+                }
             } else {
-                return Ok(Some(d));
+                break;
             }
         }
+        if d.is_none() && rust.is_none() {
+            return self.fail("K002", "expected `data` or `rust` after `as`", "a shape that files hold is written `value Name as data { .. }`, one that a Rust crate defines `value Name as rust \"path::Name\" { .. }`", "write data");
+        }
+        Ok((d, rust))
     }
     /// `as "name"` after the name of a field or an alternative
     fn key(&mut self, name: &str, data: &mut Option<InFile>) -> R<()> {
@@ -637,8 +669,9 @@ impl Parser {
             let name = self.id("a parameter")?;
             self.key(&name, data)?;
             self.need(":", "after the name")?;
-            if self.sym("&") {
-                inout |= self.kw("mut");
+            if self.is("&") && matches!(self.ahead(1), T::Id(x) if x == "mut") {
+                self.i += 2;
+                inout = true;
             }
             let ty = self.ty()?;
             let default = if self.sym("=") { Some(self.expr()?) } else { None };
@@ -666,21 +699,21 @@ impl Parser {
         match word.as_str() {
             "value" => {
                 let name = self.id("a value")?;
-                let mut data = self.data()?;
+                let (mut data, rust) = self.data()?;
                 if self.is("{") && matches!(self.ahead(1), T::Id(x) if x.starts_with(|c: char| c.is_ascii_uppercase())) && !matches!(self.ahead(2), T::Sym(":")) {
-                    return Ok(Decl { pos, name, what: What::Choice(self.choice(&mut data)?), data });
+                    return Ok(Decl { pos, name, what: What::Choice(self.choice(&mut data)?), data, rust });
                 }
                 if self.sym("{") {
                     let fields = self.params("}", &mut data)?;
                     if data.as_ref().is_some_and(|d| d.tag.is_some()) {
                         return Err(Fail::new(pos, "K002", format!("`{name}` has a tag, but no alternatives"), "a tag says which alternative of a choice it is", "remove the tag"));
                     }
-                    return Ok(Decl { pos, name, what: What::Shape(fields), data });
+                    return Ok(Decl { pos, name, what: What::Shape(fields), data, rust });
                 }
-                if data.is_some() {
-                    return self.fail("K002", "expected `{` after `as data`", "only shapes and choices are read and written", "value Name as data { field: type, }");
+                if data.is_some() || rust.is_some() {
+                    return self.fail("K002", "expected `{` after `as`", "only shapes and choices are read and written", "value Name as data { field: type, }");
                 }
-                let params = if self.sym("(") { self.params(")", &mut None)?.into_iter().map(|p| p.0).collect() } else { Vec::new() };
+                let params = if self.sym("(") { self.params(")", &mut None)?.into_iter().map(|p| Param { ty: if let Ty::Ref(t) = p.0.ty { *t } else { p.0.ty }, ..p.0 }).collect() } else { Vec::new() };
                 let ret = if self.sym("->") { Some(self.ty()?) } else { None };
                 // unless told otherwise, a value is stored and must match to the bit
                 let life = ["store", "tick", "frame"].into_iter().find(|x| self.kw(x)).unwrap_or("store").to_string();
@@ -699,7 +732,7 @@ impl Parser {
                     self.i = open;
                     v.truth = Some(self.block()?);
                     v.same_said = true;
-                    return Ok(Decl { pos, name, what: What::Value(v), data: None });
+                    return Ok(Decl { pos, name, what: What::Value(v), data: None, rust: None });
                 }
                 while !self.sym("}") {
                     let p = self.pos();
@@ -727,13 +760,19 @@ impl Parser {
                 if !v.same_said && v.life != "store" {
                     return Err(Fail::new(pos, "K013", format!("`{name}` has no `same`"), "without knowing what counts as the same answer, nothing can be skipped or compared", "write same bits; or same 0.02;"));
                 }
-                Ok(Decl { pos, name, what: What::Value(v), data: None })
+                Ok(Decl { pos, name, what: What::Value(v), data: None, rust: None })
             }
             "way" => {
                 let value = self.id("a value")?;
                 self.need(".", "before the name of the way")?;
                 let name = self.id("a way")?;
-                let mut w = Way { value, trial: false, outside: false, using: None, body: None };
+                let mut w = Way {
+                    value,
+                    trial: false,
+                    outside: false,
+                    using: None,
+                    body: None,
+                };
                 loop {
                     if self.kw("on") {
                         while self.kw("cpu") || self.kw("gpu") {}
@@ -753,7 +792,7 @@ impl Parser {
                 } else {
                     self.need(";", "at the end of a way without a body")?;
                 }
-                Ok(Decl { pos, name, what: What::Way(w), data: None })
+                Ok(Decl { pos, name, what: What::Way(w), data: None, rust: None })
             }
             "ask" | "fact" => {
                 let name = self.id("a value")?;
@@ -768,7 +807,7 @@ impl Parser {
                     self.need(";", "at the end of the line")?;
                     v.push((n, x));
                 }
-                Ok(Decl { pos, name, what: if word == "ask" { What::Ask(v) } else { What::Fact(v) }, data: None })
+                Ok(Decl { pos, name, what: if word == "ask" { What::Ask(v) } else { What::Fact(v) }, data: None, rust: None })
             }
             "step" => {
                 let name = self.id("a step")?;
@@ -783,11 +822,11 @@ impl Parser {
                     lists[k] = self.names()?.into_iter().map(|x| x.0).collect();
                 }
                 let [r, w] = lists;
-                Ok(Decl { pos, name, what: What::Step(r, w, self.block()?), data: None })
+                Ok(Decl { pos, name, what: What::Step(r, w, self.block()?), data: None, rust: None })
             }
             "check" => {
                 let name = self.id("a check")?;
-                Ok(Decl { pos, name, what: What::Check(self.block()?), data: None })
+                Ok(Decl { pos, name, what: What::Check(self.block()?), data: None, rust: None })
             }
             x => {
                 let fix = match x {
@@ -1041,7 +1080,17 @@ impl Parser {
             let pos = self.pos();
             let kind = if self.kw("let") || self.is_kw("var") {
                 let mut var = self.kw("var");
-                let fails = matches!(self.t(), T::Id(x) if ["Some", "None", "Ok", "Err"].contains(&x.as_str())) || matches!(self.t(), T::Id(x) if x.starts_with(|c: char| c.is_ascii_uppercase())) && matches!(self.ahead(1), T::Sym(":")) && matches!(self.ahead(2), T::Sym(":"));
+                // a name in capitals, also inside a tuple
+                let big = |x: &str| x.starts_with(|c: char| c.is_ascii_uppercase());
+                let some = |x: &str| ["Some", "None", "Ok", "Err"].contains(&x);
+                let fails = match self.t() {
+                    T::Id(x) => some(x) || big(x) && matches!(self.ahead(1), T::Sym(":")) && matches!(self.ahead(2), T::Sym(":")),
+                    T::Sym("(") => (1..).map(|k| self.ahead(k)).take_while(|t| !matches!(t, T::Sym("=" | ";" | "{") | T::End)).scan(1, |deep, t| {
+                        *deep += match t { T::Sym("(") => 1, T::Sym(")") => -1, _ => 0 };
+                        (*deep > 0).then_some(t)
+                    }).any(|t| matches!(t, T::Id(x) if big(x))),
+                    _ => false,
+                };
                 if fails {
                     let p = self.pattern()?;
                     self.need("=", "after the pattern")?;
@@ -1131,6 +1180,8 @@ impl Parser {
     fn looped(&mut self) -> R<Loop> {
         let par = self.is_kw("par") && !matches!(self.ahead(1), T::Id(x) if x == "in");
         self.i += usize::from(par);
+        let unroll = self.is_kw("unroll") && !matches!(self.ahead(1), T::Id(x) if x == "in");
+        self.i += usize::from(unroll);
         let mut inout = self.is_kw("mut");
         let pat = self.pat()?;
         if !self.kw("in") {
@@ -1149,7 +1200,7 @@ impl Parser {
             Over::List(a)
         };
         self.bare = bare;
-        Ok(Loop { par, pat, inout, over, body: self.block()? })
+        Ok(Loop { par, unroll, pat, inout, over, body: self.block()? })
     }
     fn cond(&mut self) -> R<Cond> {
         let bare = std::mem::replace(&mut self.bare, true);
@@ -1196,12 +1247,12 @@ impl Parser {
             self.i += 1;
             let b = self.binary(p)?;
             let kind = match (op, s) {
-                (Some(op), _) => Kind::Bin(op, Box::new(a), Box::new(b)),
+                (Some(op), _) => Kind::Bin(op, Box::new(bare(a)), Box::new(bare(b))),
                 (None, "??") => Kind::OrElse(Box::new(a), Box::new(b)),
                 _ => match b.kind {
-                    Kind::Name(f) => Kind::Call(f, vec![a], false),
+                    Kind::Name(f) => Kind::Call(f, vec![bare(a)], false),
                     Kind::Call(f, mut v, m) => {
-                        v.insert(0, a);
+                        v.insert(0, bare(a));
                         Kind::Call(f, v, m)
                     }
                     _ => return Err(Fail::new(b.pos, "K002", "expected the name of something to call after `|>`", "the result on the left is passed as the first argument", "x |> f or x |> f(y)")),
@@ -1224,12 +1275,12 @@ impl Parser {
         if self.sym("!") {
             return Ok(Expr { pos, kind: Kind::Not(Box::new(self.unary_prefix()?)) });
         }
-        // a read-only & and * mean nothing: a value is always a value
+        // a read-only * means nothing, and & only where a type says or keeps it
         if self.sym("&") {
             if self.kw("mut") {
                 return Ok(Expr { pos, kind: Kind::Mut(Box::new(self.unary_prefix()?)) });
             }
-            return self.unary_prefix();
+            return Ok(Expr { pos, kind: Kind::Ref(Box::new(self.unary_prefix()?)) });
         }
         if self.sym("*") {
             return self.unary_prefix();
@@ -1242,7 +1293,6 @@ impl Parser {
             while !self.sym("|") {
                 v.push(self.id("a parameter")?);
                 if self.sym(":") {
-                    self.sym("&");
                     self.ty()?;
                 }
                 if !self.sym(",") {
@@ -1254,6 +1304,52 @@ impl Parser {
         }
         let e = self.primary()?;
         self.postfix(e)
+    }
+    /// The inside of `json!( .. )`: `null`, `[..]`, `{ "key": value }`, or a value
+    fn json(&mut self) -> R<Expr> {
+        let pos = self.pos();
+        let x = |kind| Expr { pos, kind };
+        let pick = |a: &str, f: Fill| x(Kind::Pick("Json".into(), a.into(), f));
+        if self.kw("null") {
+            return Ok(pick("Null", Fill::None));
+        }
+        if self.sym("[") {
+            let mut v = Vec::new();
+            while !self.sym("]") {
+                v.push(self.json()?);
+                if !self.sym(",") {
+                    self.need("]", "at the end of the list")?;
+                    break;
+                }
+            }
+            return Ok(pick("List", Fill::Tuple(vec![x(Kind::List(v))])));
+        }
+        if self.sym("{") {
+            let mut v = Vec::new();
+            while !self.sym("}") {
+                let key = if let (T::Str(s), T::Sym(":")) = (self.t().clone(), self.ahead(1)) {
+                    self.i += 1;
+                    x(Kind::Str(s))
+                } else {
+                    self.need("(", "a key in quotes, or an expression in ( )")?;
+                    let e = self.expr()?;
+                    self.need(")", "after the key")?;
+                    e
+                };
+                self.need(":", "after the key")?;
+                v.push(x(Kind::Tuple(vec![key, self.json()?])));
+                if !self.sym(",") {
+                    self.need("}", "at the end of the object")?;
+                    break;
+                }
+            }
+            let map = if v.is_empty() { Vec::new() } else { vec![x(Kind::List(v))] };
+            return Ok(pick("Map", Fill::Tuple(vec![x(Kind::Call("map".into(), map, false))])));
+        }
+        let e = self::bare(self.expr()?);
+        // a number written here has all the digits of f64
+        let e = if let Kind::Float(..) = e.kind { x(Kind::Call("f64".into(), vec![e], false)) } else { e };
+        Ok(x(Kind::Call("to_json".into(), vec![e], false)))
     }
     fn args(&mut self) -> R<Vec<Expr>> {
         let bare = std::mem::replace(&mut self.bare, false);
@@ -1283,8 +1379,8 @@ impl Parser {
                 }
                 let n = self.id("a field")?;
                 if self.sym("(") {
-                    let mut v = vec![e];
-                    v.extend(self.args()?);
+                    let mut v = vec![bare(e)];
+                    v.extend(self.args()?.into_iter().map(bare));
                     e = Expr { pos, kind: Kind::Call(n, v, true) };
                 } else {
                     e = Expr { pos, kind: Kind::Dot(Box::new(e), n) };
@@ -1376,7 +1472,7 @@ impl Parser {
                     "None" => return k(Kind::None),
                     "match" => {
                         let bare = std::mem::replace(&mut self.bare, true);
-                        let e = self.expr()?;
+                        let e = self::bare(self.expr()?);
                         self.bare = bare;
                         return k(Kind::Match(Box::new(e), self.arms()?));
                     }
@@ -1390,6 +1486,15 @@ impl Parser {
                         self.need(")", "at the end of matches!")?;
                         self.bare = bare;
                         return k(Kind::Is(Box::new(e), Box::new(p)));
+                    }
+                    "json" if self.is("!") && matches!(self.ahead(1), T::Sym("(")) => {
+                        self.i += 2;
+                        let bare = std::mem::replace(&mut self.bare, false);
+                        let e = self.json()?;
+                        self.sym(",");
+                        self.need(")", "at the end of json!")?;
+                        self.bare = bare;
+                        return Ok(e);
                     }
                     "format" if self.is("!") && matches!(self.ahead(1), T::Sym("(")) => {
                         self.i += 2;
@@ -1473,7 +1578,10 @@ impl Parser {
                         }
                     }
                     self.i += 1;
-                    return k(Kind::Call(x, self.args()?, false));
+                    let v = self.args()?;
+                    // `Some(&x)` holds the way to `x`. A call takes everything that way
+                    let v = if x == "Some" { v } else { v.into_iter().map(bare).collect() };
+                    return k(Kind::Call(x, v, false));
                 }
                 if x.starts_with(|c: char| c.is_ascii_uppercase()) && self.is("{") && self.opens() {
                     self.i += 1;
@@ -1490,7 +1598,7 @@ impl Parser {
     }
     /// Whether the `{` here opens the fields of a shape: not in `if x {`
     fn opens(&self) -> bool {
-        !self.bare || (matches!(self.ahead(1), T::Id(_)) && matches!(self.ahead(2), T::Sym(":" | ",")))
+        !self.bare || (matches!(self.ahead(1), T::Id(_)) && matches!(self.ahead(2), T::Sym(":" | ",")) && !matches!((self.ahead(2), self.ahead(3)), (T::Sym(":"), T::Sym(":"))))
     }
     /// The fields after `{` and what `..` copies the rest from
     fn fields(&mut self) -> R<(Vec<(String, Expr)>, Option<Box<Expr>>)> {
@@ -1515,6 +1623,11 @@ impl Parser {
         self.bare = bare;
         Ok((v, base))
     }
+}
+
+/// Without the `&` in front, where it says nothing
+pub fn bare(e: Expr) -> Expr {
+    if let Kind::Ref(e) = e.kind { *e } else { e }
 }
 
 /// The closest name, or none when more than three letters differ.

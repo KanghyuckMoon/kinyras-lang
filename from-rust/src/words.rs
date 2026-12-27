@@ -207,6 +207,116 @@ impl Tx<'_> {
         X::new(format!("{{ let {k}: {say} = parse({}); {k} }}", a.s), r)
     }
 
+    /// The alternative of `Json` that `Value::Array` and its like are
+    pub fn json_kind(&self, p: &syn::Path) -> Option<&'static str> {
+        let v = crate::types::segments(p);
+        let (last, of) = v.split_last()?;
+        if !self.ts.w.outside(&self.at, of, "serde_json", "Value") {
+            return None;
+        }
+        Some(match last.as_str() {
+            "Null" => "Null",
+            "Bool" => "Bool",
+            "Number" => "Num",
+            "String" => "Str",
+            "Array" => "List",
+            "Object" => "Map",
+            _ => return None,
+        })
+    }
+    /// `Value::String(x)` and `Value::from(x)`
+    pub fn json_made(&mut self, p: &syn::Path, x: &syn::Expr, s: Span) -> X {
+        let kind = self.json_kind(p);
+        let want = match kind {
+            Some("List") => Some(Ty::List(Box::new(Ty::Json))),
+            Some("Map") => Some(Ty::Map(Box::new(Ty::Str), Box::new(Ty::Json))),
+            Some("Num") => return self.own("a number of JSON on its own", s),
+            _ => None,
+        };
+        let x = self.e(x, want.as_ref());
+        if !self.ts.holds(&x.t) {
+            return if self.last { self.gap("serde", s) } else { X::new("?", Ty::Json) };
+        }
+        let x = listed(self, x);
+        X::new(kind.map_or(format!("to_json({x})"), |k| format!("Json::{k}({x})")), Ty::Json)
+    }
+    /// `json!(..)`
+    pub fn json_text(&mut self, m: &syn::Macro) -> X {
+        X::new(format!("json!({})", self.json_part(m.tokens.clone(), m.span())), Ty::Json)
+    }
+    fn json_part(&mut self, t: proc_macro2::TokenStream, s: Span) -> String {
+        use proc_macro2::{Delimiter, TokenTree as T};
+        let v: Vec<T> = t.clone().into_iter().collect();
+        let split = |g: &proc_macro2::Group| -> Vec<Vec<T>> {
+            let all: Vec<T> = g.stream().into_iter().collect();
+            all.split(|t| matches!(t, T::Punct(p) if p.as_char() == ',')).filter(|v| !v.is_empty()).map(<[T]>::to_vec).collect()
+        };
+        match &v[..] {
+            [T::Ident(i)] if i == "null" => return "null".into(),
+            [T::Group(g)] if g.delimiter() == Delimiter::Bracket => {
+                return format!("[{}]", split(g).into_iter().map(|p| self.json_part(p.into_iter().collect(), s)).collect::<Vec<_>>().join(", "));
+            }
+            [T::Group(g)] if g.delimiter() == Delimiter::Brace => {
+                let mut o = Vec::new();
+                for p in split(g) {
+                    match &p[..] {
+                        [T::Literal(k), T::Punct(c), rest @ ..] if c.as_char() == ':' && !rest.is_empty() => o.push(format!("{k}: {}", self.json_part(rest.iter().cloned().collect(), s))),
+                        _ => return self.own("json! with a key that is computed", s).s,
+                    }
+                }
+                return if o.is_empty() { "{}".into() } else { format!("{{ {} }}", o.join(", ")) };
+            }
+            _ => {}
+        }
+        let Ok(e) = syn::parse2::<syn::Expr>(t) else { return self.own("this json!", s).s };
+        let x = self.e(&e, None);
+        if !self.ts.holds(&x.t) {
+            if x.t.known() || self.last {
+                return self.own("json! of a value that is not data", s).s;
+            }
+            return "?".into();
+        }
+        // a list or a block in it would be read as JSON
+        if x.s.starts_with(['[', '{']) { format!("({})", listed(self, x)) } else { listed(self, x) }
+    }
+    pub fn json_method(&mut self, m: &syn::ExprMethodCall, a: X, n: &str) -> X {
+        let s = m.span();
+        // what is lent needs a name to lend from
+        if !plain(&a.s) && matches!(n, "as_str" | "as_array" | "as_object" | "get") {
+            let k = self.new_name();
+            let r = self.json_method(m, X::new(k.clone(), Ty::Json), n);
+            return X::new(format!("{{ let {k}: Json = {}; {} }}", a.s, r.s), r.t);
+        }
+        let copy = |t: &mut Self, f: String, ty: Ty| {
+            let k = t.new_name();
+            X::new(format!("match {f} {{ Some({k}) => Some(clone({k})), None => None }}"), Ty::Opt(Box::new(ty)))
+        };
+        let map = Ty::Map(Box::new(Ty::Str), Box::new(Ty::Json));
+        match (n, m.args.len()) {
+            ("is_null" | "is_string" | "is_number" | "is_array" | "is_object", 0) => X::new(format!("{n}({})", a.s), Ty::Bool),
+            ("is_boolean", 0) => X::new(format!("matches!({}, Json::Bool(_))", a.s), Ty::Bool),
+            ("as_bool", 0) => X::new(format!("as_bool({})", a.s), Ty::Opt(Box::new(Ty::Bool))),
+            ("as_i64", 0) => X::new(format!("as_int({})", a.s), Ty::Opt(Box::new(Ty::Int("i64")))),
+            ("as_u64", 0) => X::new(format!("as_u64({})", a.s), Ty::Opt(Box::new(Ty::Int("u64")))),
+            ("as_f64", 0) => X::new(format!("as_f64({})", a.s), Ty::Opt(Box::new(Ty::F64))),
+            ("as_str", 0) => copy(self, format!("as_str({})", a.s), Ty::Str),
+            ("as_array", 0) => copy(self, format!("as_array({})", a.s), Ty::List(Box::new(Ty::Json))),
+            ("as_object", 0) => copy(self, format!("as_object({})", a.s), map),
+            ("get", 1) => {
+                let x = self.e(&m.args[0], None);
+                match x.t {
+                    Ty::Str => copy(self, format!("json_key({}, {})", a.s, x.s), Ty::Json),
+                    Ty::Int(_) => copy(self, format!("json_item({}, {})", a.s, x.s), Ty::Json),
+                    _ if !self.last => X::new("?", Ty::Opt(Box::new(Ty::Json))),
+                    _ => self.own("get of this from JSON", s),
+                }
+            }
+            ("to_string", 0) => X::new(format!("write_json({})", a.s), Ty::Str),
+            ("get_mut" | "as_object_mut" | "as_array_mut" | "take" | "pointer_mut", _) => self.gap("places kept in a value (&mut)", s),
+            _ => self.own(format!("{n} of JSON"), s),
+        }
+    }
+
     pub fn map_method(&mut self, m: &syn::ExprMethodCall, a: X, n: &str) -> X {
         let s = m.span();
         let (k, v) = match a.t.clone() {
@@ -508,6 +618,22 @@ impl Tx<'_> {
                 }
                 let (k, say) = (self.new_name(), self.say(&res(t.clone())));
                 X::new(format!("{{ let {k}: {say} = {}({}); {k} }}", if toml { "read_toml" } else { "read_json" }, x.s), res(t))
+            }
+            "to_value" if self.ts.holds(&x.t) && !toml => {
+                let k = self.new_name();
+                X::new(format!("{{ let {k}: Json! = Ok(to_json({})); {k} }}", x.s), res(Ty::Json))
+            }
+            "from_value" if x.t == Ty::Json => {
+                let turbo = if let syn::Expr::Path(p) = &*c.func { crate::method::turbo(self, &p.path.segments.last().unwrap().arguments) } else { None };
+                let t = turbo.or_else(|| if let Some(Ty::Res(t, _)) = want { Some((**t).clone()) } else { None }).unwrap_or(Ty::Unknown);
+                if !t.known() {
+                    return if self.last { self.own("data whose type is not known", s) } else { X::new("?", res(t)) };
+                }
+                if !self.ts.holds(&t) {
+                    return self.gap("serde", s);
+                }
+                let (k, say) = (self.new_name(), self.say(&res(t.clone())));
+                X::new(format!("{{ let {k}: {say} = from_json({}); {k} }}", x.s), res(t))
             }
             "to_string" | "to_string_pretty" if self.ts.holds(&x.t) && !(toml && n.ends_with("pretty")) => {
                 if toml {

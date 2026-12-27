@@ -211,6 +211,7 @@ fn words(p: &Program, t: &Type) -> String {
         Type::Tuple(v) => format!("({})", v.iter().map(|t| words(p, t)).collect::<Vec<_>>().join(", ")),
         Type::Opt(t) => format!("{}?", words(p, t)),
         Type::List(t) => format!("[{}]", words(p, t)),
+        Type::Ref(t) => format!("&{}", words(p, t)),
         Type::Array(t, n) => format!("[{}; {n}]", words(p, t)),
         Type::Map(k, v) => format!("map<{}, {}>", words(p, k), words(p, v)),
         t => format!("{t:?}"),
@@ -222,10 +223,17 @@ pub fn hosts(p: &Program) -> Vec<usize> {
     v.sort_unstable();
     v
 }
+/// Whether Rust copies it without being told. A type of another crate may not
+fn copies(p: &Program, t: &Type) -> bool {
+    t.plain(&p.shapes) && !of_rust(p, t)
+}
+fn of_rust(p: &Program, t: &Type) -> bool {
+    t.any(&p.shapes, &|t| matches!(t, Type::Shape(i) if p.shapes[*i].rust.is_some()))
+}
 /// Whether the bytes are the whole value, in every program
 fn packs(p: &Program, t: &Type) -> bool {
     match t {
-        Type::Str | Type::List(_) | Type::Map(..) => false,
+        Type::Str | Type::List(_) | Type::Map(..) | Type::Ref(_) => false,
         Type::Shape(i) => p.shapes[*i].choice.is_empty() && p.shapes[*i].fields.iter().all(|f| packs(p, &f.1)),
         Type::Opt(t) | Type::Array(t, _) => packs(p, t),
         Type::Tuple(v) => v.iter().all(|t| packs(p, t)),
@@ -258,6 +266,10 @@ struct Out<'a> {
     small: Cell<bool>,
     /// `T!` was written
     tried: Cell<bool>,
+    /// `Json` was written
+    loose: Cell<bool>,
+    /// The lifetime written in types: none inside bodies
+    life: Cell<&'static str>,
     /// lines of `text::OPS` that were written
     texts: BTreeSet<usize>,
     /// names of the items of a map: they are references to them
@@ -282,6 +294,24 @@ impl<T, E> KinTried<T, E> for Result<T, E> {
     #[inline(always)] fn kin_tag(&self) -> i64 { self.is_err() as i64 }
     #[inline(always)] fn Ok__0(&self) -> &T { match self { Ok(x) => x, _ => unreachable!() } }
     #[inline(always)] fn Err__0(&self) -> &E { match self { Err(x) => x, _ => unreachable!() } }
+}
+"#;
+/// Added when the program holds text of files whose shape is not known: `serde_json::Value` read the way every other choice is read.
+/// The number of an alternative is its place in `value Json` of `std.kin`
+const LOOSE: &str = r#"
+trait KinJson { fn kin_tag(&self) -> i64; fn Bool__0(&self) -> bool; fn Int__0(&self) -> i64; fn U64__0(&self) -> i64; fn Num__0(&self) -> f64; fn Str__0(&self) -> &String; fn List__0(&self) -> &Vec<serde_json::Value>; fn Map__0(&self) -> &serde_json::Map<String, serde_json::Value>; }
+impl KinJson for serde_json::Value {
+    fn kin_tag(&self) -> i64 {
+        use serde_json::Value as V;
+        match self { V::Null => 0, V::Bool(_) => 1, V::Number(n) => if n.is_i64() { 2 } else if n.is_u64() { 3 } else { 4 }, V::String(_) => 5, V::Array(_) => 6, V::Object(_) => 7 }
+    }
+    fn Bool__0(&self) -> bool { self.as_bool().unwrap() }
+    fn Int__0(&self) -> i64 { self.as_i64().unwrap() }
+    fn U64__0(&self) -> i64 { self.as_u64().unwrap() as i64 }
+    fn Num__0(&self) -> f64 { self.as_f64().unwrap() }
+    fn Str__0(&self) -> &String { match self { serde_json::Value::String(x) => x, _ => unreachable!() } }
+    fn List__0(&self) -> &Vec<serde_json::Value> { match self { serde_json::Value::Array(x) => x, _ => unreachable!() } }
+    fn Map__0(&self) -> &serde_json::Map<String, serde_json::Value> { match self { serde_json::Value::Object(x) => x, _ => unreachable!() } }
 }
 "#;
 /// Every value that can be called (and the checks, if `tests`) as one file.
@@ -319,7 +349,7 @@ pub fn export_plug(p: &Program, entries: &[&str]) -> Result<String, String> {
 /// The program as the source of such a library
 pub fn library(p: &Program, entries: &[&str]) -> Result<String, String> {
     let live = plugs(p, entries)?;
-    let mut o = Out { p, plug: true, live, names: names(p), s: write(p, false, Serde::None, Vec::new(), false, None), deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
+    let mut o = Out { p, plug: true, live, names: names(p), s: write(p, false, Serde::None, Vec::new(), false, None), deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), loose: Cell::new(false), life: Cell::new(""), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
     o.library();
     Ok(o.s)
 }
@@ -327,11 +357,20 @@ fn plugs(p: &Program, entries: &[&str]) -> Result<Vec<usize>, String> {
     if let Some(k) = hosts(p).first() {
         return Err(format!("`{}` comes from outside: a program with outside values cannot be plugged", p.funcs[*k].name));
     }
+    if let Some(s) = p.shapes.iter().find(|s| s.rust.is_some()) {
+        return Err(format!("`{}` is a type of another crate: a program with one cannot be plugged, since a library is made without crates", s.name));
+    }
     entries.iter().map(|n| {
         let k = *p.index.get(*n).ok_or(format!("there is no value named `{n}`"))?;
         let f = &p.funcs[k];
         if f.ret == Type::Unit || f.params.iter().any(|i| i.1) {
             return Err(format!("`{n}` cannot be plugged: it needs an answer and no `&mut`"));
+        }
+        if f.ret.any(&p.shapes, &|t| matches!(t, Type::Ref(_))) || f.params.iter().any(|i| f.locals[i.0].ty.borrows(&p.shapes)) {
+            return Err(format!("`{n}` cannot be plugged: it takes or gives something borrowed inside another value"));
+        }
+        if f.ret.loose(&p.shapes) || f.params.iter().any(|i| f.locals[i.0].ty.loose(&p.shapes)) {
+            return Err(format!("`{n}` cannot be plugged: it takes or gives a `Json`, and a library is made without serde"));
         }
         if reached(p, vec![k]).iter().filter_map(|k| p.funcs[*k].body.as_ref()).any(|b| { let mut x = false; each(b, &mut |e| x |= matches!(e.k, K::Data(..))); x }) {
             return Err(format!("`{n}` cannot be plugged: it reads or writes the text of files, and a library is made without serde"));
@@ -393,7 +432,7 @@ fn key_shapes(p: &Program) -> BTreeSet<usize> {
                 look(p, k, true, out);
                 look(p, v, key, out);
             }
-            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(p, t, key, out),
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => look(p, t, key, out),
             Type::Tuple(v) => v.iter().for_each(|t| look(p, t, key, out)),
             Type::Shape(i) if key && out.insert(*i) => p.shapes[*i].fields.iter().for_each(|f| look(p, &f.1, true, out)),
             _ => {}
@@ -404,15 +443,20 @@ fn key_shapes(p: &Program) -> BTreeSet<usize> {
     p.funcs.iter().for_each(|f| f.locals.iter().map(|l| &l.ty).chain([&f.ret]).for_each(|t| look(p, t, false, &mut out)));
     out
 }
+/// What `std.kin` has for `Json` is only written where it is used, since it needs serde_json
+fn asides(p: &Program, k: usize) -> bool {
+    let f = &p.funcs[k];
+    p.index.get("json_null").is_some_and(|j| p.funcs[*j].pos.file == f.pos.file) && (f.ret.loose(&p.shapes) || f.params.iter().any(|i| f.locals[i.0].ty.loose(&p.shapes)))
+}
 fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, plain: Option<&[Source]>) -> String {
     let std = |k: usize| plain.is_some_and(|f| f[p.funcs[k].pos.file as usize].name == "std.kin");
-    let mut want: Vec<usize> = p.index.iter().filter(|(n, k)| !n.contains('.') && p.funcs[**k].body.is_some() && !std(**k)).map(|x| *x.1).collect();
+    let mut want: Vec<usize> = p.index.iter().filter(|(n, k)| !n.contains('.') && p.funcs[**k].body.is_some() && !std(**k) && !asides(p, **k)).map(|x| *x.1).collect();
     if tests {
         want.extend(p.checks.iter().map(|c| c.1));
     }
     // whether files hold the shape, and the values that its defaults are
     let data = |s: &Shape| !s.tried() && match serde { Serde::None => false, Serde::Said => s.form.is_some(), Serde::All => true };
-    for s in p.shapes.iter().filter(|s| data(s) && s.form.is_some() && s.choice.is_empty()) {
+    for s in p.shapes.iter().filter(|s| data(s) && s.form.is_some() && s.choice.is_empty() && s.rust.is_none()) {
         want.extend(s.fields.iter().zip(&s.defaults).filter(|x| x.1.is_some()).map(|(f, _)| p.index[&format!("{}.{}", s.name, f.0)]));
     }
     let all = reached(p, want);
@@ -423,7 +467,9 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     if all.iter().any(|k| !p.funcs[*k].pars.is_empty()) {
         head += TOGETHER;
     }
-    let mut o = Out { p, plug, live, names: names(p), s: head, deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
+    let uses: String = p.shapes.iter().filter_map(|s| Some((s, s.rust.as_ref()?))).map(|(s, path)| if path.rsplit("::").next() == Some(&s.name) { format!("use {path};\n") } else { format!("use {path} as {};\n", s.name) }).collect();
+    head = head.replacen("use std::sync", &format!("{uses}use std::sync"), 1);
+    let mut o = Out { p, plug, live, names: names(p), s: head, deep: 0, loops: Vec::new(), count: 0, f: 0, lean: Lean::default(), few: HashMap::new(), small: Cell::new(false), tried: Cell::new(false), loose: Cell::new(false), life: Cell::new(""), texts: BTreeSet::new(), items: HashSet::new(), held: Some(Vec::new()), plain: None, said: BTreeSet::new() };
     o.plain = plain;
     if plain.is_some() {
         o.names = names_plain(p);
@@ -440,14 +486,17 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     }
     let keys = key_shapes(p);
     let keyed = |s: &Shape| p.shapes.iter().position(|x| x.name == s.name).is_some_and(|i| keys.contains(&i));
-    for s in p.shapes.iter().filter(|s| !s.choice.is_empty() && !s.tried()) {
+    for s in p.shapes.iter().filter(|s| !s.choice.is_empty() && !s.tried() && !s.json()) {
         o.above_shape(&s.name);
         o.choice(s, data(s), keyed(s));
     }
-    for s in p.shapes.iter().filter(|s| s.choice.is_empty()) {
-        let copy = s.fields.iter().all(|f| f.1.plain(&p.shapes));
+    for s in p.shapes.iter().filter(|s| s.choice.is_empty() && s.rust.is_none()) {
+        let copy = s.fields.iter().all(|f| copies(p, &f.1));
         o.above_shape(&s.name);
-        let _ = write!(o.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{}pub struct {} {{\n", if copy { ", Copy" } else { "" }, if keyed(s) { ", Eq, PartialOrd, Ord" } else { "" }, if data(s) { ", serde::Serialize, serde::Deserialize" } else { "" }, if data(s) && s.form.as_ref().is_some_and(|f| !f.open) { "#[serde(deny_unknown_fields)]\n" } else { "" }, s.name);
+        // what borrows can be written to a file, but not read from it
+        let life = borrowed(s, p);
+        o.life.set(life.1);
+        let _ = write!(o.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{}pub struct {}{} {{\n", if copy { ", Copy" } else { "" }, if keyed(s) { ", Eq, PartialOrd, Ord" } else { "" }, if !data(s) { "" } else if life.0.is_empty() { ", serde::Serialize, serde::Deserialize" } else { ", serde::Serialize" }, if data(s) && life.0.is_empty() && s.form.as_ref().is_some_and(|f| !f.open) { "#[serde(deny_unknown_fields)]\n" } else { "" }, s.name, life.0);
         for (k, (n, _)) in s.fields.iter().enumerate() {
             let said = if data(s) { o.said(s, k) } else { String::new() };
             if !said.is_empty() {
@@ -456,6 +505,7 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
             let _ = writeln!(o.s, "    pub {}: {},", word(n), o.ty(&s.fields[k].1));
         }
         o.s += "}\n";
+        o.life.set("");
         if data(s) {
             o.defaults(s);
         }
@@ -485,6 +535,9 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     if o.tried.get() {
         o.s += TRIED;
     }
+    if o.loose.get() {
+        o.s += LOOSE;
+    }
     if o.small.get() {
         if plain.is_none() {
             o.s += SMALL;
@@ -498,6 +551,10 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     o.s
 }
 
+/// The lifetime after the name of a shape that borrows, and in its fields
+fn borrowed(s: &Shape, p: &Program) -> (&'static str, &'static str) {
+    if s.fields.iter().any(|f| f.1.borrows(&p.shapes)) { ("<'a>", "'a ") } else { ("", "") }
+}
 /// How Rust copies it. A list or a string may be a part of another, which has no `clone`
 fn copied(t: &Type) -> &'static str {
     match t { Type::List(_) => "to_vec()", Type::Str => "to_string()", _ => "clone()" }
@@ -616,11 +673,16 @@ impl Out<'_> {
             Data::WriteJson => ("serde_json", "to_string"),
             Data::WriteJsonPretty => ("serde_json", "to_string_pretty"),
             Data::WriteToml => ("toml", "to_string"),
+            Data::ToJson => ("serde_json", "to_value"),
+            Data::FromJson => ("", ""),
         };
         if d.reads() {
             let Type::Shape(i) = e.ty else { unreachable!() };
             let t = &self.p.shapes[i].fields[1].1;
             let (t, x) = (self.ty(t), self.refer(x));
+            if d == Data::FromJson {
+                return format!("<{t} as serde::Deserialize>::deserialize({x}).map_err(|e: serde_json::Error| e.to_string())");
+            }
             return format!("{krate}::{name}::<{t}>({x}).map_err(|e| e.to_string())");
         }
         let x = self.place(x, false);
@@ -640,7 +702,19 @@ impl Out<'_> {
     }
     /// A choice is an enum. Code reads its number and its fields through functions; a field is only read after the number was looked at
     fn choice(&mut self, s: &Shape, json: bool, keyed: bool) {
-        let copy = s.fields.iter().all(|f| f.1.plain(&self.p.shapes));
+        let copy = s.fields.iter().all(|f| copies(self.p, &f.1));
+        let life = borrowed(s, self.p);
+        self.life.set(life.1);
+        if s.rust.is_some() {
+            // its functions have to stand in a trait
+            let from = self.s.len();
+            self.reads(s, "");
+            let open = self.s.split_off(from);
+            let signs: String = open.lines().filter_map(|l| Some(format!("    {};\n", l.split_once(" { match self")?.0))).collect();
+            let _ = writeln!(self.s, "\ntrait {0}InKin {{\n{signs}}}\nimpl{1} {0}InKin for {0}{1} {{{open}", s.name, life.0);
+            self.life.set("");
+            return;
+        }
         let simple = s.fields.len() == 1;
         let mut how: Vec<String> = Vec::new();
         if let (true, Some(f)) = (json, &s.form) {
@@ -648,7 +722,7 @@ impl Out<'_> {
             how.extend(f.tag.iter().map(|t| format!("tag = {t:?}")));
         }
         let how = if how.is_empty() { String::new() } else { format!("#[serde({})]\n", how.join(", ")) };
-        let _ = write!(self.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{how}pub enum {} {{\n", if copy { ", Copy" } else { "" }, match (simple, keyed) { (true, true) => ", Eq, Hash, PartialOrd, Ord", (true, _) => ", Eq, Hash", (_, true) => ", Eq, PartialOrd, Ord", _ => "" }, if json { ", serde::Serialize, serde::Deserialize" } else { "" }, s.name);
+        let _ = write!(self.s, "\n#[derive(Clone, Debug, PartialEq{}{}{})]\n{how}pub enum {} {{\n", if copy { ", Copy" } else { "" }, match (simple, keyed) { (true, true) => ", Eq, Hash, PartialOrd, Ord", (true, _) => ", Eq, Hash", (_, true) => ", Eq, PartialOrd, Ord", _ => "" }, if json { ", serde::Serialize, serde::Deserialize" } else { "" }, format_args!("{}{}", s.name, life.0));
         for a in &s.choice {
             if let (true, Some(f)) = (json, &s.form) {
                 let key = &f.alts[s.choice.iter().position(|x| x.name == a.name).unwrap()];
@@ -666,19 +740,25 @@ impl Out<'_> {
             }).collect();
             let _ = writeln!(self.s, "    {}{},", a.name, if fields.is_empty() { String::new() } else if a.tuple { format!("({})", fields.join(", ")) } else { format!(" {{ {} }}", fields.join(", ")) });
         }
-        let n = &s.name;
-        let tags: String = s.choice.iter().enumerate().map(|(i, a)| format!("{n}::{} {{ .. }} => {i}, ", a.name)).collect();
-        let _ = writeln!(self.s, "}}\nimpl {n} {{\n    #[inline(always)] fn kin_tag(&self) -> i64 {{ match self {{ {tags}}} }}");
-        for a in &s.choice {
-            for k in a.fields.clone() {
-                let other = if s.choice.len() > 1 { ", _ => unreachable!()" } else { "" };
-                let _ = writeln!(self.s, "    #[inline(always)] fn {}(&self) -> &{} {{ match self {{ {n}::{} {{ {}: x, .. }} => x{other} }} }}", word(&s.fields[k].0), self.ty(&s.fields[k].1), a.name, if a.tuple { s.short(k).to_string() } else { word(s.short(k)) });
-            }
-        }
-        self.s += "}\n";
+        let _ = write!(self.s, "}}\nimpl{0} {1}{0} {{", life.0, s.name);
+        self.reads(s, "#[inline(always)] ");
+        self.life.set("");
         if json {
             self.defaults(s);
         }
+    }
+    /// The functions that read a choice
+    fn reads(&mut self, s: &Shape, hint: &str) {
+        let n = &s.name;
+        let tags: String = s.choice.iter().enumerate().map(|(i, a)| format!("{n}::{} {{ .. }} => {i}, ", a.name)).collect();
+        let _ = writeln!(self.s, "\n    {hint}fn kin_tag(&self) -> i64 {{ match self {{ {tags}}} }}");
+        for a in &s.choice {
+            for k in a.fields.clone() {
+                let other = if s.choice.len() > 1 { ", _ => unreachable!()" } else { "" };
+                let _ = writeln!(self.s, "    {hint}fn {}(&self) -> &{} {{ match self {{ {n}::{} {{ {}: x, .. }} => x{other} }} }}", word(&s.fields[k].0), self.ty(&s.fields[k].1), a.name, if a.tuple { s.short(k).to_string() } else { word(s.short(k)) });
+            }
+        }
+        self.s += "}\n";
     }
     /// The shapes and tuples among the arguments of these values as keys
     fn keys(&mut self, kept: &[usize]) {
@@ -700,6 +780,11 @@ impl Out<'_> {
         for k in kept {
             let f = &self.p.funcs[*k];
             f.params.iter().for_each(|i| look(self.p, &f.locals[i.0].ty, &mut shapes, &mut tuples));
+        }
+        if shapes.iter().any(|i| self.p.shapes[*i].json()) {
+            // text tells numbers apart to the bit
+            self.s += "impl tables::Key for serde_json::Value { fn mix(&self, h: u64) -> u64 { tables::Key::mix(&self.to_string(), h) } fn same(&self, o: &Self) -> bool { self.to_string() == o.to_string() } }\nimpl tables::Key for serde_json::Map<String, serde_json::Value> { fn mix(&self, h: u64) -> u64 { self.iter().fold(h, |h, (k, v)| tables::Key::mix(v, tables::Key::mix(k, h))) } fn same(&self, o: &Self) -> bool { self.len() == o.len() && self.iter().zip(o).all(|(a, b)| a.0 == b.0 && tables::Key::same(a.1, b.1)) } }\n";
+            shapes.retain(|i| !self.p.shapes[*i].json());
         }
         let mut choices: Vec<String> = Vec::new();
         let named: HashMap<usize, String> = shapes.iter().map(|i| (*i, self.ty(&Type::Shape(*i)))).collect();
@@ -741,7 +826,7 @@ impl Out<'_> {
         let call = format!("{name}({})", list(&|_, a| a.0.clone(), ", "));
         let made = if f.ret.flat() { call.clone() } else if let Type::List(e) = &f.ret {
             // the memory of the answer that has to leave is used again
-            if e.plain(&self.p.shapes) { format!("tables::again(T.with(|t| t.borrow_mut().leave(at)), {call})") } else { format!("std::rc::Rc::from({call})") }
+            if copies(self.p, e) { format!("tables::again(T.with(|t| t.borrow_mut().leave(at)), {call})") } else { format!("std::rc::Rc::from({call})") }
         } else { format!("std::rc::Rc::new({call})") };
         let hash = args.iter().fold("0".to_string(), |h, a| format!("tables::Key::mix({}{}, {h})", if a.2.flat() { "&" } else { "" }, a.0));
         let old = self.own("k");
@@ -782,17 +867,36 @@ impl Out<'_> {
         let call = format!("{}{}({})", self.names[k], if self.p.funcs[k].places.is_some() { "__kept" } else { "" }, a.join(", "));
         if first.is_empty() { call } else { format!("{{ {first}{call} }}") }
     }
+    /// Whether something that value `k` gives back borrows from its parameters
+    fn flows(&self, k: usize) -> bool {
+        let f = &self.p.funcs[k];
+        let gives = f.ret.borrows(&self.p.shapes) || f.params.iter().any(|p| p.1 && f.locals[p.0].ty.borrows(&self.p.shapes));
+        gives && self.p.lends[k].iter().any(|x| x.own || x.within)
+    }
+    /// The type of the answer of value `k`
+    fn gives(&self, k: usize) -> String {
+        self.life.set(if self.flows(k) { "'a " } else { "'static " });
+        let t = self.ty(&self.p.funcs[k].ret);
+        self.life.set("");
+        t
+    }
     /// The parameters of a value as Rust writes them
     fn param(&self, k: usize, n: usize) -> String {
         let f = &self.p.funcs[k];
         let (i, inout) = f.params[n];
-        match &f.locals[i].ty {
+        // the answer can borrow from the parameter, or from what the parameter borrows from
+        let (own, within) = if self.flows(k) { (self.p.lends[k][n].own, self.p.lends[k][n].within || inout) } else { (false, false) };
+        let own = if own { "'a " } else { "" };
+        self.life.set(if within { "'a " } else { "" });
+        let t = match &f.locals[i].ty {
             t if inout => format!("&mut {}", self.ty(t)),
-            Type::List(e) => format!("&[{}]", self.ty(e)),
-            Type::Str => "&str".into(),
+            Type::List(e) => format!("&{own}[{}]", self.ty(e)),
+            Type::Str => format!("&{own}str"),
             t if t.flat() => self.ty(t),
-            t => format!("&{}", self.ty(t)),
-        }
+            t => format!("&{own}{}", self.ty(t)),
+        };
+        self.life.set("");
+        t
     }
     /// The module `plug` of the program
     fn takes(&mut self) {
@@ -943,6 +1047,18 @@ impl Out<'_> {
             Type::V2 => "[f32; 2]".into(),
             Type::V3 => "[f32; 3]".into(),
             Type::Str => "String".into(),
+            Type::Ref(t) => {
+                let a = self.life.get();
+                match &**t {
+                    Type::Str => format!("&{a}str"),
+                    Type::List(t) => format!("&{a}[{}]", self.ty(t)),
+                    t => format!("&{a}{}", self.ty(t)),
+                }
+            }
+            Type::Map(k, v) if **k == Type::Str && matches!(**v, Type::Shape(i) if self.p.shapes[i].json()) => {
+                self.loose.set(true);
+                "serde_json::Map<String, serde_json::Value>".into()
+            }
             Type::Map(k, v) if **v == Type::Unit => format!("std::collections::BTreeSet<{}>", self.ty(k)),
             Type::Map(k, v) => format!("std::collections::BTreeMap<{}, {}>", self.ty(k), self.ty(v)),
             Type::List(t) => format!("Vec<{}>", self.ty(t)),
@@ -954,6 +1070,11 @@ impl Out<'_> {
                 let f = &self.p.shapes[*i].fields;
                 format!("Result<{}, {}>", self.ty(&f[1].1), self.ty(&f[2].1))
             }
+            Type::Shape(i) if self.p.shapes[*i].json() => {
+                self.loose.set(true);
+                "serde_json::Value".into()
+            }
+            Type::Shape(i) if !self.life.get().is_empty() && t.borrows(&self.p.shapes) => format!("{}<{}>", self.p.shapes[*i].name, self.life.get().trim_end()),
             Type::Shape(i) => self.p.shapes[*i].name.clone(),
         }
     }
@@ -1009,14 +1130,23 @@ impl Out<'_> {
             self.line("}");
             return;
         } else if f.params.is_empty() {
-            let t = self.ty(&f.ret);
+            let t = self.gives(k);
             self.line(&format!("{}fn {name}() -> &'static {t} {{", if self.plug && !self.live.contains(&k) { "" } else { "pub " }));
             self.swap(k);
             self.line(&format!("    static V: OnceLock<{t}> = OnceLock::new();"));
             self.line("    V.get_or_init(|| {");
         } else {
-            let ps: Vec<String> = f.params.iter().enumerate().map(|(n, (i, _))| format!("{}: {}", self.local(*i), self.param(k, n))).collect();
-            let ret = if f.ret == Type::Unit { String::new() } else { format!(" -> {}", self.ty(&f.ret)) };
+            let mut ps: Vec<String> = f.params.iter().enumerate().map(|(n, (i, _))| format!("{}: {}", self.local(*i), self.param(k, n))).collect();
+            let mut ret = if f.ret == Type::Unit { String::new() } else { format!(" -> {}", self.gives(k)) };
+            let mut life = if self.flows(k) { "<'a>" } else { "" };
+            // with one thing to borrow from, Rust needs no name for the lifetime
+            let from = f.params.iter().zip(&ps).map(|(p, t)| t.matches('&').count() + 2 * usize::from(f.locals[p.0].ty.borrows(&self.p.shapes))).sum::<usize>();
+            if self.plain.is_some() && !life.is_empty() && from == 1 {
+                life = "";
+                ps.iter_mut().for_each(|p| *p = p.replace("&'a ", "&"));
+                ret = ret.replace("&'a ", "&").replace("<'a>", "<'_>");
+            }
+            let name = format!("{name}{life}");
             let open = if self.live.is_empty() || self.live.contains(&k) { "pub " } else { "" };
             if let (Some(n), Type::List(t)) = (self.lean.gives, &f.ret) {
                 let args = f.params.iter().map(|(i, _)| self.local(*i)).collect::<Vec<_>>().join(", ");
@@ -1247,7 +1377,10 @@ impl Out<'_> {
             K::Field(a, k) => {
                 let p = self.place(a, change);
                 match &a.ty {
+                    Type::Shape(i) if self.p.shapes[*i].json() && *k > 0 && e.ty.flat() => format!("{p}.{}()", word(&self.p.shapes[*i].fields[*k].0)),
                     Type::Shape(i) if !self.p.shapes[*i].choice.is_empty() => if *k == 0 { format!("{p}.kin_tag()") } else { format!("(*{p}.{}())", word(&self.p.shapes[*i].fields[*k].0)) },
+                    // the crate may count with another integer
+                    Type::Shape(i) if e.ty == Type::Int && !change && self.p.shapes[*i].rust.is_some() => format!("({p}.{} as i64)", word(&self.p.shapes[*i].fields[*k].0)),
                     Type::Shape(i) => format!("{p}.{}", word(&self.p.shapes[*i].fields[*k].0)),
                     _ => format!("{p}.{k}"),
                 }
@@ -1269,6 +1402,7 @@ impl Out<'_> {
                 let k = self.refer(k);
                 format!("(*{}.{}({k}).expect(\"there is no such key in the map\"))", self.place(a, change), if change { "get_mut" } else { "get" })
             }
+            K::Deref(a) => format!("(*{})", self.val(a)),
             K::S(x) => format!("(*{x:?})"),
             K::Text(n, v) if crate::text::OPS[*n].part => format!("(*{})", self.text(*n, v)),
             K::Unwrap(a, _) => format!("(*{}.{}().unwrap())", self.place(a, change), if change { "as_mut" } else { "as_ref" }),
@@ -1289,6 +1423,7 @@ impl Out<'_> {
         match &e.k {
             K::S(x) => format!("{x:?}"),
             K::Text(n, v) if crate::text::OPS[*n].part => self.text(*n, v),
+            K::Deref(a) => self.val(a),
             _ => format!("&{}", self.place(e, false)),
         }
     }
@@ -1320,6 +1455,11 @@ impl Out<'_> {
         if matches!(k, Keyed::Get | Keyed::Has) {
             let k2 = self.refer(&v[1]);
             let m = self.place(&v[0], false);
+            if let (Keyed::Get, Type::Opt(t), Type::Map(_, v)) = (k, t, &v[0].ty) {
+                if matches!(&**t, Type::Ref(t) if t == v) {
+                    return format!("{m}.get({k2}){}", if matches!(**v, Type::Str | Type::List(_)) { ".map(|x| &x[..])" } else { "" });
+                }
+            }
             return if k == Keyed::Get { format!("{m}.get({k2}).cloned()") } else { format!("{m}.{}({k2})", if set { "contains" } else { "contains_key" }) };
         }
         let key = self.val(&v[1]);
@@ -1342,7 +1482,7 @@ impl Out<'_> {
     fn val(&mut self, e: &E) -> String {
         if e.place() {
             let p = self.place(e, false);
-            return if e.ty.flat() { p } else { format!("{p}.{}", copied(&e.ty)) };
+            return if e.ty.flat() || matches!(e.ty, Type::Ref(_)) { p } else { format!("{p}.{}", copied(&e.ty)) };
         }
         match &e.k {
             K::F(x) if self.plain.is_some() && x.abs() == f32::MAX => if *x > 0.0 { "f32::MAX".into() } else { "f32::MIN".into() },
@@ -1357,7 +1497,7 @@ impl Out<'_> {
             K::S(x) => if x.is_empty() { "String::new()".into() } else { format!("{x:?}.to_string()") },
             K::Field(..) | K::Comp(..) | K::At(..) | K::CompAt(..) | K::Unwrap(..) | K::Key(..) => {
                 let p = self.place(e, false);
-                if e.ty.flat() { p } else { format!("{p}.{}", copied(&e.ty)) }
+                if e.ty.flat() || matches!(e.ty, Type::Ref(_)) { p } else { format!("{p}.{}", copied(&e.ty)) }
             }
             K::Slice(..) => format!("{}.{}", self.place(e, false), copied(&e.ty)),
             K::Text(n, v) => {
@@ -1413,17 +1553,34 @@ impl Out<'_> {
                 let c = self.call(*k, v);
                 if self.shared(e) { format!("(*{c}).{}", copied(&e.ty)) } else { c }
             }
+            K::Lend(a, _) => {
+                let whole = matches!(a.k, K::Slice(..)) || !matches!(a.ty, Type::Str | Type::List(_)) || matches!(a.k, K::S(_)) || matches!(a.k, K::Text(n, _) if crate::text::OPS[n].part);
+                format!("{}{}", self.refer(a), if whole { "" } else { "[..]" })
+            }
+            K::Deref(_) => unreachable!("a place"),
             K::Mut(_) => unreachable!("the caller writes the place to pass"),
             K::Shape(v, _) => {
                 let Type::Shape(i) = e.ty else { unreachable!() };
                 let s = &self.p.shapes[i];
                 if let (Some(E { k: K::I(tag), .. }), false) = (v.first(), s.choice.is_empty()) {
                     let a = &s.choice[*tag as usize];
+                    if s.json() {
+                        self.loose.set(true);
+                        let x = if a.fields.is_empty() { String::new() } else { self.val(&v[a.fields.start]) };
+                        return match a.name.as_str() {
+                            "Null" => "serde_json::Value::Null".into(),
+                            "Bool" => format!("serde_json::Value::Bool({x})"),
+                            "Str" => format!("serde_json::Value::String({x})"),
+                            "List" => format!("serde_json::Value::Array({x})"),
+                            "Map" => format!("serde_json::Value::Object({x})"),
+                            _ => format!("serde_json::Value::from({x})"),
+                        };
+                    }
                     let f: Vec<String> = a.fields.clone().map(|k| if a.tuple { self.val(&v[k]) } else { format!("{}: {}", word(s.short(k)), self.val(&v[k])) }).collect();
                     let f = if f.is_empty() { String::new() } else if a.tuple { format!("({})", f.join(", ")) } else { format!(" {{ {} }}", f.join(", ")) };
                     return format!("{}::{}{f}", if s.tried() { "Result" } else { &s.name }, a.name);
                 }
-                let f: Vec<String> = v.iter().enumerate().map(|(k, e)| format!("{}: {}", word(&self.p.shapes[i].fields[k].0), self.val(e))).collect();
+                let f: Vec<String> = v.iter().enumerate().map(|(k, e)| format!("{}: {}{}", word(&self.p.shapes[i].fields[k].0), self.val(e), if e.ty == Type::Int && self.p.shapes[i].rust.is_some() { " as _" } else { "" })).collect();
                 format!("{} {{ {} }}", self.p.shapes[i].name, f.join(", "))
             }
             K::Tuple(v) => format!("({},)", self.many(v)),
@@ -1431,7 +1588,7 @@ impl Out<'_> {
             K::List(v) if matches!(e.ty, Type::Array(..)) => format!("[{}]", self.many(v)),
             K::Fill(a, _) if matches!(e.ty, Type::Array(..)) => {
                 let (Type::Array(_, n), v) = (&e.ty, self.val(a)) else { unreachable!() };
-                if a.ty.plain(&self.p.shapes) { format!("[{v}; {n}]") } else { format!("{{ let x = {v}; std::array::from_fn(|_| x.clone()) }}") }
+                if copies(self.p, &a.ty) { format!("[{v}; {n}]") } else { format!("{{ let x = {v}; std::array::from_fn(|_| x.clone()) }}") }
             }
             K::List(v) => format!("vec![{}]", self.many(v)),
             K::Fill(a, n) => format!("vec![{}; kin_index({})]", self.val(a), self.val(n)),

@@ -343,6 +343,15 @@ impl World {
         r
     }
 
+    /// Whether a path means `name` of the crate `krate`, which is not read here: written out, or brought in by `use`
+    pub fn outside(&self, at: &Mod, path: &[String], krate: &str, name: &str) -> bool {
+        let whole = |v: &[String]| v.len() >= 2 && v[0] == krate && v[v.len() - 1] == name;
+        let Some((first, rest)) = path.split_first() else { return false };
+        whole(path) || self.scopes.get(at).is_some_and(|s| {
+            s.uses.get(first).is_some_and(|u| whole(&[u.as_slice(), rest].concat())) || path.len() == 1 && first == name && s.globs.iter().any(|g| g.len() == 1 && g[0] == krate)
+        })
+    }
+
     /// `crate/path/file.rs:12`
     pub fn place(&self, root: &Path, id: Id) -> String {
         let i = &self.items[id];

@@ -79,10 +79,17 @@ fn serde_becomes_as_data() {
 /// Every rule for strings, maps and reasons, compared with the Rust that it stands for
 #[test]
 fn strings_maps_and_reasons_give_the_same() {
-    let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-words", std::process::id()));
+    all_the_same("words", ONE, include_str!("../shadow/words.rs"));
+}
+#[test]
+fn json_and_what_borrows_give_the_same() {
+    let deps = format!("{ONE}serde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = {{ version = \"1\", features = [\"float_roundtrip\"] }}\n");
+    all_the_same("loose", &deps, include_str!("../shadow/loose.rs"));
+}
+fn all_the_same(what: &str, toml: &str, code: &str) {
+    let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-{what}", std::process::id()));
     let (root, copy) = (dir.join("root"), dir.join("copy"));
-    let code = include_str!("../shadow/words.rs");
-    for (name, text) in [("one/Cargo.toml", ONE), ("one/src/lib.rs", code)] {
+    for (name, text) in [("one/Cargo.toml", toml), ("one/src/lib.rs", code)] {
         for to in [&root, &copy] {
             std::fs::create_dir_all(to.join(name).parent().unwrap()).unwrap();
             std::fs::write(to.join(name), text).unwrap();

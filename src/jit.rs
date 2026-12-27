@@ -143,6 +143,7 @@ const FL: MemFlagsData = MemFlagsData::trusted();
 fn slots(t: &Type, out: &mut Vec<types::Type>) {
     match t {
         Type::Unit | Type::Never => {}
+        Type::Ref(_) => unreachable!("erased before machine code"),
         Type::Bool => out.push(types::I8),
         Type::Int => out.push(types::I64),
         Type::Small(Small::U8) => out.push(types::I8),
@@ -1379,6 +1380,7 @@ impl<'p, 'a, 'b, 'c> Gen<'p, 'a, 'b, 'c> {
             return self.load(&e.ty, p, o);
         }
         match &e.k {
+            K::Lend(..) | K::Deref(_) => unreachable!("erased before machine code"),
             K::F(x) => vec![self.b.ins().f32const(*x)],
             K::D(x) => vec![self.b.ins().f64const(*x)],
             K::I(x) => {

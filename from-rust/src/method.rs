@@ -10,6 +10,9 @@ const SAME: &[&str] = &["clone", "to_owned", "as_ref", "as_deref", "as_slice", "
 pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X {
     let n = m.method.to_string();
     let s = m.span();
+    if a.t == Ty::Json && matches!(n.as_str(), "as_str" | "to_string") {
+        return t.json_method(m, a, &n);
+    }
     if SAME.contains(&n.as_str()) && m.args.is_empty() {
         if n == "into" {
             return match want {
@@ -121,6 +124,7 @@ pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X
             }
         },
         Ty::Str | Ty::Char => t.str_method(m, a, &n, want),
+        Ty::Json => t.json_method(m, a, &n),
         Ty::Map(..) | Ty::Set(_) => t.map_method(m, a, &n),
         Ty::Res(..) => t.res_method(m, a, &n, want),
         Ty::Unknown => {

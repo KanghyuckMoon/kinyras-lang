@@ -29,3 +29,33 @@ value first_below(n: int, most: f32, gap: any) -> int? {
     }
     None
 }
+
+// Text of a file whose shape is not known. A key that is not there and `null` read the same through `j["key"]`
+value Json { Null, Bool(bool), Int(int), U64(int), Num(f64), Str(str), List([Json]), Map(map<str, Json>) }
+value json_null -> Json { Json::Null }
+value json_key(j: Json, key: str) -> &Json? { match j { Json::Map(m) => get(m, key), _ => None } }
+value json_item(j: Json, at: int) -> &Json? { match j { Json::List(v) => get(v, at), _ => None } }
+value json_at_key(j: Json, key: str) -> &Json { json_key(j, key) ?? json_null }
+value json_at_item(j: Json, at: int) -> &Json { json_item(j, at) ?? json_null }
+value as_str(j: Json) -> &str? { match j { Json::Str(s) => Some(&s), _ => None } }
+value as_array(j: Json) -> &[Json]? { match j { Json::List(v) => Some(&v), _ => None } }
+value as_object(j: Json) -> &map<str, Json>? { match j { Json::Map(m) => Some(&m), _ => None } }
+value as_bool(j: Json) -> bool? { match j { Json::Bool(x) => Some(x), _ => None } }
+value as_int(j: Json) -> int? { match j { Json::Int(x) => Some(x), _ => None } }
+value as_i64(j: Json) -> int? { match j { Json::Int(x) => Some(x), _ => None } }
+// a number too large for int is not given
+value as_u64(j: Json) -> int? { match j { Json::Int(x) if x >= 0 => Some(x), _ => None } }
+value as_f64(j: Json) -> f64? {
+    match j {
+        Json::Num(x) => Some(x),
+        Json::Int(x) => Some(f64(x)),
+        // the bits of a number from 2^63 on: half of it, with the lost bit kept so that it rounds the same
+        Json::U64(x) => Some(f64(bit_or(shr(x, 1), bit_and(x, 1))) * 2.0),
+        _ => None,
+    }
+}
+value is_null(j: Json) -> bool { matches!(j, Json::Null) }
+value is_string(j: Json) -> bool { matches!(j, Json::Str(_)) }
+value is_number(j: Json) -> bool { matches!(j, Json::Int(_) | Json::U64(_) | Json::Num(_)) }
+value is_array(j: Json) -> bool { matches!(j, Json::List(_)) }
+value is_object(j: Json) -> bool { matches!(j, Json::Map(_)) }

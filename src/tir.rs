@@ -22,6 +22,9 @@ pub enum Type {
     Array(Box<Type>, usize),
     /// `map<K, V>`, always in the order of its keys. `set<K>` is one whose values are nothing
     Map(Box<Type>, Box<Type>),
+    /// `&T`: the way to something that lies elsewhere. Never `&` of a type that fits in registers. Machine code holds the thing
+    /// itself without what its lists hold (`erase`)
+    Ref(Box<Type>),
 }
 
 /// Integers of fewer bits than `int`. Registers hold them in their own width; in memory each takes 4 bytes, filled up with zeros
@@ -82,6 +85,8 @@ pub struct Shape {
     pub choice: Vec<Alt>,
     /// It is written `as data`: files hold it
     pub form: Option<Form>,
+    /// `as rust "path"`: the type of a Rust crate that exported Rust uses in its place
+    pub rust: Option<String>,
 }
 
 /// How a shape stands in a file
@@ -115,6 +120,10 @@ impl Shape {
     /// `T!` or `Result<T, E>`: the answer or why there is none
     pub fn tried(&self) -> bool {
         self.name.ends_with('!') || self.name.starts_with("Result<")
+    }
+    /// Text of a file whose shape is not known: `std.kin` has it
+    pub fn json(&self) -> bool {
+        self.name == "Json"
     }
     pub fn opaque(&self) -> bool {
         self.fields.len() == 1 && self.fields[0].0 == "outside" && self.fields[0].1 == Type::Int
@@ -257,6 +266,10 @@ pub enum K {
     /// `m[k]` of a map. A place
     Key(Box<E>, Box<E>, Pos),
     Map(Keyed, Vec<E>),
+    /// `&x`
+    Lend(Box<E>, Pos),
+    /// What a `&T` leads to
+    Deref(Box<E>),
 }
 
 /// What is done with a map or a set
@@ -285,6 +298,9 @@ pub enum Data {
     WriteJson,
     WriteJsonPretty,
     WriteToml,
+    /// Any value for files as a `Json`, and back
+    ToJson,
+    FromJson,
 }
 impl Data {
     pub fn named(n: &str) -> Option<Data> {
@@ -294,11 +310,13 @@ impl Data {
             "write_json" => Data::WriteJson,
             "write_json_pretty" => Data::WriteJsonPretty,
             "write_toml" => Data::WriteToml,
+            "to_json" => Data::ToJson,
+            "from_json" => Data::FromJson,
             _ => return None,
         })
     }
     pub fn reads(self) -> bool {
-        matches!(self, Data::ReadJson | Data::ReadToml)
+        matches!(self, Data::ReadJson | Data::ReadToml | Data::FromJson)
     }
 }
 
@@ -335,6 +353,8 @@ pub struct Func {
     pub pars: Vec<(Id, Id)>,
     /// Counters of the loops that could be marked `for par`. Filled only for `kin slow`
     pub could: Vec<Id>,
+    /// Counters of the loops marked `for unroll`, which only a shader heeds
+    pub unroll: Vec<Id>,
     pub body: Option<E>,
 }
 
@@ -342,7 +362,7 @@ impl Type {
     /// Types that can be spread over registers
     pub fn flat(&self) -> bool {
         match self {
-            Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) => false,
+            Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) | Type::Ref(_) => false,
             Type::Opt(t) => t.flat(),
             Type::Tuple(v) => v.iter().all(Type::flat),
             _ => true,
@@ -351,22 +371,40 @@ impl Type {
     /// Types with no list, string or map inside, for which copying the bytes is enough
     pub fn plain(&self, shapes: &[Shape]) -> bool {
         match self {
-            Type::List(_) | Type::Str | Type::Map(..) => false,
+            Type::List(_) | Type::Str | Type::Map(..) | Type::Ref(_) => false,
             Type::Shape(i) => shapes[*i].fields.iter().all(|f| f.1.plain(shapes)),
             Type::Opt(t) | Type::Array(t, _) => t.plain(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.plain(shapes)),
             _ => true,
         }
     }
-    /// Whether there is an outside thing inside. `deep` is a depth that makes shapes holding themselves end
-    pub fn outside(&self, shapes: &[Shape], deep: usize) -> bool {
-        match self {
-            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => t.outside(shapes, deep),
-            Type::Tuple(v) => v.iter().any(|t| t.outside(shapes, deep)),
-            Type::Map(k, v) => k.outside(shapes, deep) || v.outside(shapes, deep),
-            Type::Shape(i) => shapes[*i].opaque() || deep < 16 && shapes[*i].fields.iter().any(|f| f.1.outside(shapes, deep + 1)),
-            _ => false,
+    /// Whether `f` holds for this type or one inside it
+    pub fn any(&self, shapes: &[Shape], f: &impl Fn(&Type) -> bool) -> bool {
+        fn look(t: &Type, shapes: &[Shape], f: &impl Fn(&Type) -> bool, seen: &mut Vec<usize>) -> bool {
+            f(t) || match t {
+                Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => look(t, shapes, f, seen),
+                Type::Tuple(v) => v.iter().any(|t| look(t, shapes, f, seen)),
+                Type::Map(k, v) => look(k, shapes, f, seen) || look(v, shapes, f, seen),
+                Type::Shape(i) if !seen.contains(i) => {
+                    seen.push(*i);
+                    shapes[*i].fields.iter().any(|x| look(&x.1, shapes, f, seen))
+                }
+                _ => false,
+            }
         }
+        look(self, shapes, f, &mut Vec::new())
+    }
+    /// Whether there is an outside thing inside
+    pub fn outside(&self, shapes: &[Shape]) -> bool {
+        self.any(shapes, &|t| matches!(t, Type::Shape(i) if shapes[*i].opaque()))
+    }
+    /// Whether there is a `&T` inside
+    pub fn borrows(&self, shapes: &[Shape]) -> bool {
+        self.any(shapes, &|t| matches!(t, Type::Ref(_)))
+    }
+    /// Whether there is a `Json` inside
+    pub fn loose(&self, shapes: &[Shape]) -> bool {
+        self.any(shapes, &|t| matches!(t, Type::Shape(i) if shapes[*i].json()))
     }
     pub fn say(&self, shapes: &[Shape]) -> String {
         match self {
@@ -387,6 +425,8 @@ impl Type {
             Type::Map(k, v) if **v == Type::Unit => format!("set<{}>", k.say(shapes)),
             Type::Map(k, v) => format!("map<{}, {}>", k.say(shapes), v.say(shapes)),
             Type::Shape(i) => shapes[*i].name.clone(),
+            Type::Ref(t) if matches!(**t, Type::Opt(_)) => format!("&({})", t.say(shapes)),
+            Type::Ref(t) => format!("&{}", t.say(shapes)),
         }
     }
     /// What a map gives one by one: `(key, value)`, or the key of a set
@@ -398,7 +438,7 @@ impl Type {
     pub fn keyed(&self, shapes: &[Shape]) -> bool {
         match self {
             Type::Bool | Type::Int | Type::Small(_) | Type::Str => true,
-            Type::Opt(t) | Type::Array(t, _) => t.keyed(shapes),
+            Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => t.keyed(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.keyed(shapes)),
             Type::Shape(i) => !shapes[*i].opaque() && shapes[*i].fields.iter().all(|f| f.1.keyed(shapes)),
             _ => false,
@@ -438,7 +478,8 @@ impl E {
     /// Whether the expression refers to a place rather than giving a value
     pub fn place(&self) -> bool {
         match &self.k {
-            K::Local(_) => true,
+            // what a `&T` leads to lies somewhere, however the `&T` was made
+            K::Local(_) | K::Deref(_) => true,
             // a value without parameters is computed once and everyone reads the same place
             K::Call(_, v) => v.is_empty() && e_reads(&self.ty),
             K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) | K::Key(e, ..) => e.place(),
@@ -453,6 +494,14 @@ impl E {
             _ => None,
         }
     }
+    /// Whether the way to it goes through a `&T`
+    pub fn through(&self) -> bool {
+        match &self.k {
+            K::Deref(_) => true,
+            K::Field(e, _) | K::Comp(e, _) | K::At(e, ..) | K::CompAt(e, ..) | K::Unwrap(e, _) | K::Key(e, ..) => e.through(),
+            _ => false,
+        }
+    }
     pub fn root(&self) -> Option<Id> {
         match &self.k {
             K::Local(i) => Some(*i),
@@ -464,4 +513,78 @@ impl E {
 
 fn e_reads(t: &Type) -> bool {
     !matches!(t, Type::Unit | Type::Never)
+}
+
+/// What machine code is made from: a `&T` is a `T` whose lists lie where they lay. `crate::lend` has made sure that nothing changes
+/// them while it is used, and `own` that a copy is taken where a `T` is wanted
+pub fn erase(shapes: &mut [Shape], funcs: &mut [Func]) {
+    fn ty(t: &mut Type) {
+        match t {
+            Type::Ref(x) => {
+                *t = std::mem::replace(x, Type::Unit);
+                ty(t);
+            }
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => ty(t),
+            Type::Map(k, v) => {
+                ty(k);
+                ty(v);
+            }
+            Type::Tuple(v) => v.iter_mut().for_each(ty),
+            _ => {}
+        }
+    }
+    fn ex(e: &mut E) {
+        while let K::Lend(x, _) | K::Deref(x) = &mut e.k {
+            *e = std::mem::replace(x, E::new(Type::Unit, K::None));
+        }
+        ty(&mut e.ty);
+        match &mut e.k {
+            K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) | K::None => {}
+            K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) | K::Lend(a, _) | K::Deref(a) => ex(a),
+            K::CompAt(a, b, _) | K::At(a, b, _) | K::Key(a, b, _) | K::Bin(_, a, b, _) | K::Fill(a, b) | K::Push(a, b) | K::Append(a, b) | K::Truncate(a, b) | K::SortBy(a, b) | K::Rng(a, b) => {
+                ex(a);
+                ex(b);
+            }
+            K::Slice(a, i, j, _) => {
+                ex(a);
+                i.iter_mut().chain(j).for_each(|e| ex(e));
+            }
+            K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) | K::Data(_, v) | K::Text(_, v) | K::Format(_, v) | K::Map(_, v) => v.iter_mut().for_each(ex),
+            K::If(a, b, c) => [a, b, c].into_iter().for_each(|e| ex(e)),
+            K::Block(_, v, l) => {
+                v.iter_mut().for_each(st);
+                l.iter_mut().for_each(|e| ex(e));
+            }
+        }
+    }
+    fn st(s: &mut S) {
+        match s {
+            S::Let(_, e) | S::Expr(e) => ex(e),
+            S::Set(a, b) => {
+                ex(a);
+                ex(b);
+            }
+            S::Range(_, a, b, v) => {
+                ex(a);
+                ex(b);
+                v.iter_mut().for_each(st);
+            }
+            S::While(a, v) => {
+                ex(a);
+                v.iter_mut().for_each(st);
+            }
+            S::Return(e) | S::Leave(_, e) => e.iter_mut().for_each(ex),
+            S::Must(e, v, ..) => {
+                ex(e);
+                v.iter_mut().for_each(|x| ex(&mut x.1));
+            }
+            S::Break | S::Continue | S::Line(_) => {}
+        }
+    }
+    shapes.iter_mut().flat_map(|s| &mut s.fields).for_each(|f| ty(&mut f.1));
+    for f in funcs {
+        ty(&mut f.ret);
+        f.locals.iter_mut().for_each(|l| ty(&mut l.ty));
+        f.body.iter_mut().for_each(ex);
+    }
 }

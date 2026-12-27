@@ -53,8 +53,14 @@ fn copy_out(name: &syn::Ident, what: &What) -> String {
         }
         _ => return String::new(),
     };
+    let g = match what {
+        What::Struct(s) => &s.generics,
+        What::Enum(e) => &e.generics,
+        _ => unreachable!(),
+    };
+    let life = if g.lifetimes().next().is_none() { String::new() } else { format!("<{}>", g.lifetimes().map(|_| "'_").collect::<Vec<_>>().join(", ")) };
     let heavy = if heavy.is_empty() { "1".into() } else { heavy };
-    format!(" {} #[allow(warnings)] impl ::kin_shadow::Val for {name} {{ fn to(&self) -> ::kin_shadow::V {{ {body} }} fn weight(&self) -> usize {{ {heavy} }} }}", cfgs(attrs))
+    format!(" {} #[allow(warnings)] impl ::kin_shadow::Val for {name}{life} {{ fn to(&self) -> ::kin_shadow::V {{ {body} }} fn weight(&self) -> usize {{ {heavy} }} }}", cfgs(attrs))
 }
 
 /// The function with its old body inside, or nothing if it cannot be wrapped
@@ -67,8 +73,14 @@ fn wrapped(ts: &Types, id: Id, b: &Bytes) -> Option<(usize, usize, String)> {
     if sig.constness.is_some() || sig.unsafety.is_some() {
         return None;
     }
-    // A lifetime of the block around the method cannot be named from inside it
-    let owner = owner.map(|o| src(o).split(' ').map(|w| if w.starts_with('\'') { "'_" } else { w }).collect::<Vec<_>>().join(" "));
+    // The trait around the old body has the lifetimes of the block around the method, which cannot be named from inside it
+    let mut lives: Vec<String> = Vec::new();
+    if let Some(o) = &owner {
+        src(o).split(' ').filter(|w| w.starts_with('\'') && !["'_", "'static"].contains(w)).for_each(|w| if !lives.contains(&w.to_string()) { lives.push(w.into()) });
+    }
+    let named = owner.map(src);
+    let life = |l: &str| if lives.is_empty() { String::new() } else { format!("<{}>", lives.iter().map(|x| if l.is_empty() { x.as_str() } else { l }).collect::<Vec<_>>().join(", ")) };
+    let owner = named.as_ref().map(|o| o.split(' ').map(|w| if w.starts_with('\'') && w != "'static" { "'_" } else { w }).collect::<Vec<_>>().join(" "));
     let own = |s: String| output.map_or(s.clone(), |o| s.replace("Self :: Output", &src(o)));
     let mut names = Vec::new();
     let mut outer = Vec::new();
@@ -95,13 +107,13 @@ fn wrapped(ts: &Types, id: Id, b: &Bytes) -> Option<(usize, usize, String)> {
     let body = b.text(block.brace_token.span.join());
     let old = match &owner {
         None => format!("#[allow(warnings)] fn kin_old {g}({inner}) {ret} {w} {body}"),
-        Some(o) => format!("#[allow(warnings)] trait KinOld: Sized {{ fn kin_old {g}({outer}) {ret} {w}; }} #[allow(warnings)] impl KinOld for {o} {{ fn kin_old {g}({inner}) {ret} {w} {body} }}"),
+        Some(o) => format!("#[allow(warnings)] trait KinOld{}: Sized {{ fn kin_old {g}({outer}) {ret} {w}; }} #[allow(warnings)] impl{} KinOld{} for {} {{ fn kin_old {g}({inner}) {ret} {w} {body} }}", life(""), life(""), life(""), if lives.is_empty() { o } else { named.as_ref().unwrap() }),
     };
     let call = |again: bool| {
         let v: Vec<String> = names.iter().enumerate().map(|(k, n)| if again && lent.contains(&k) { format!("&mut *{n}") } else { n.clone() }).collect();
         match &owner {
             None => format!("kin_old({})", v.join(", ")),
-            Some(o) => format!("<{o} as KinOld>::kin_old({})", v.join(", ")),
+            Some(o) => format!("<{o} as KinOld{}>::kin_old({})", life("'_"), v.join(", ")),
         }
     };
     let each = |f: &str| names.iter().map(|n| format!("::kin_shadow::Val::{f}(&{n})")).collect::<Vec<_>>();
@@ -203,7 +215,7 @@ pub fn write(ts: &Types, p: &Program, root: &Path, to: &Path, skip: &BTreeSet<Id
     let (kin, doors) = doors(ts, p);
     for (name, error, plain) in [
         ("anyhow", "impl Val for anyhow::Error { fn to(&self) -> V { V::S(self.to_string()) } }\n", "anyhow = \"1\""),
-        ("serde_json", "said!(serde_json::Error);\n", "serde_json = { version = \"1\", features = [\"float_roundtrip\"] }"),
+        ("serde_json", "said!(serde_json::Error);\nimpl Val for serde_json::Value { fn to(&self) -> V { V::S(self.to_string()) } fn weight(&self) -> usize { match self { serde_json::Value::Array(v) => 1 + v.iter().map(|x| x.weight()).sum::<usize>(), serde_json::Value::Object(m) => 1 + m.values().map(|x| x.weight()).sum::<usize>(), _ => 1 } } }\nimpl Kin for serde_json::Value { fn of(v: &V) -> Self { let V::S(i) = v else { panic!(\"door\") }; serde_json::from_str(i).expect(\"door\") } fn out(&self) -> V { V::S(self.to_string()) } }\nimpl Kin for serde_json::Map<String, serde_json::Value> { fn of(v: &V) -> Self { let v: Vec<(String, serde_json::Value)> = Kin::of(v); v.into_iter().collect() } fn out(&self) -> V { self.to() } }\nimpl Val for serde_json::Map<String, serde_json::Value> { fn to(&self) -> V { V::L(self.iter().map(|x| V::L(vec![V::S(x.0.clone()), x.1.to()])).collect()) } }\n", "serde_json = { version = \"1\", features = [\"float_roundtrip\"] }"),
         ("toml", "said!(toml::de::Error toml::ser::Error);\n", "toml = \"0.8\""),
         ("serde", "", "serde = { version = \"1\", features = [\"derive\"] }"),
     ] {

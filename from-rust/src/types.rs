@@ -16,6 +16,8 @@ pub enum Ty {
     Str,
     /// A `char`: a string of one character
     Char,
+    /// `serde_json::Value`
+    Json,
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
     /// `Result`: the answer and the reason
@@ -139,6 +141,20 @@ pub struct Types<'a> {
     /// Which shapes files can hold
     pub datas: RefCell<HashMap<Id, bool>>,
     pub sigs: RefCell<HashMap<Id, std::rc::Rc<Sig>>>,
+}
+
+/// Whether `&mut` is anywhere in a type
+fn lent(t: &syn::Type) -> bool {
+    struct Look(bool);
+    impl syn::visit::Visit<'_> for Look {
+        fn visit_type_reference(&mut self, r: &syn::TypeReference) {
+            self.0 |= r.mutability.is_some();
+            syn::visit::visit_type_reference(self, r);
+        }
+    }
+    let mut l = Look(false);
+    syn::visit::Visit::visit_type(&mut l, t);
+    l.0
 }
 
 pub fn segments(p: &syn::Path) -> Vec<String> {
@@ -300,6 +316,13 @@ impl<'a> Types<'a> {
                 _ => no("traits"),
             };
         }
+        let path = segments(p);
+        if self.w.outside(at, &path, "serde_json", "Value") {
+            return Ty::Json;
+        }
+        if self.w.outside(at, &path, "serde_json", "Map") {
+            return Ty::Map(Box::new(Ty::Str), Box::new(Ty::Json));
+        }
         // an error of a library is what it says
         let from = if p.segments.len() > 1 { p.segments[0].ident.to_string() } else { String::new() };
         match n.as_str() {
@@ -358,8 +381,17 @@ impl<'a> Types<'a> {
             What::Enum(s) => &s.generics,
             _ => return,
         };
-        for p in &g.params {
-            out.insert(if matches!(p, syn::GenericParam::Lifetime(_)) { "shapes that borrow" } else { "generics" }.into());
+        // what a shape borrows becomes a copy. What it may change somewhere else cannot
+        let fields: Vec<&syn::Field> = match &i.what {
+            What::Struct(s) => s.fields.iter().collect(),
+            What::Enum(s) => s.variants.iter().flat_map(|v| &v.fields).collect(),
+            _ => Vec::new(),
+        };
+        if fields.iter().any(|f| lent(&f.ty)) {
+            out.insert("shapes that hold a place to change (&mut)".into());
+        }
+        if g.params.iter().any(|p| !matches!(p, syn::GenericParam::Lifetime(_))) {
+            out.insert("generics".into());
         }
         if matches!(&i.what, What::Struct(s) if s.fields.is_empty()) {
             out.insert("shapes without fields".into());

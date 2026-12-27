@@ -10,6 +10,7 @@ pub mod jit;
 pub mod live;
 pub mod key;
 pub mod lean;
+pub mod lend;
 pub mod memo;
 pub mod par;
 pub mod plain;

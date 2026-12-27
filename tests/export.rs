@@ -88,7 +88,7 @@ check moved { must len(rows(5)) == 5 && len(rows(2)) == 2; }
 
 #[test]
 fn exported_checks_pass_with_overflow_checks_on() {
-    let mut files = run::sources(&["tests/ok/lang.kin".into(), "tests/ok/choice.kin".into(), "tests/ok/small.kin".into(), "tests/ok/text.kin".into(), "tests/ok/map.kin".into(), "tests/ok/error.kin".into()]).unwrap();
+    let mut files = run::sources(&["tests/ok/lang.kin".into(), "tests/ok/choice.kin".into(), "tests/ok/small.kin".into(), "tests/ok/text.kin".into(), "tests/ok/map.kin".into(), "tests/ok/error.kin".into(), "tests/ok/borrow.kin".into()]).unwrap();
     files.push(run::Source { name: "more.kin".into(), text: MORE.into() });
     let text = rust_out::export(&run::parse(&files).unwrap(), true, false);
     assert!(!text.contains("super::outside"), "nothing outside is used here");
@@ -101,7 +101,7 @@ fn exported_checks_pass_with_overflow_checks_on() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let ran = Command::new(&exe).output().unwrap();
     let said = String::from_utf8_lossy(&ran.stdout);
-    assert!(ran.status.success() && said.contains("37 passed"), "{said}");
+    assert!(ran.status.success() && said.contains("40 passed"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -303,6 +303,7 @@ fn plain_rust_gives_the_same_answers_and_reads_well() {
     let tour = plain("tour", &["examples/tour.kin"], "");
     plain("lang", &["tests/ok/lang.kin", "tests/ok/choice.kin", "tests/ok/small.kin"], MORE);
     plain("words", &["tests/ok/text.kin", "tests/ok/map.kin", "tests/ok/error.kin"], "");
+    let borrow = plain("borrow", &["tests/ok/borrow.kin"], "");
     let order = plain("order", &[], ORDER);
     for (text, part) in [
         (&terrain, "/// Material slides down wherever the slope is steeper than `talus`\npub fn eroded("),
@@ -313,6 +314,8 @@ fn plain_rust_gives_the_same_answers_and_reads_well() {
         (&picture, "= if let Some("),
         (&picture, "let rows: Vec<Vec<f32>> = together("),
         (&tour, "bounces: ball.bounces + 1,"),
+        (&borrow, "pub struct Look<'a> {"),
+        (&borrow, "pub fn longest(xs: &[Item]) -> &str {"),
         (&order, "// the smaller part first\n    let b: f32 = a * (x - (y - 1.0));"),
     ] {
         assert!(text.contains(part), "{part}\n{text}");
@@ -361,3 +364,83 @@ check order_of_arithmetic {
     must both(true, false, 1) == false && both(false, true, 1) && both(true, false, 5);
 }
 "#;
+
+/// What borrows may not outlive what it borrows from, and what is borrowed may not change meanwhile
+#[test]
+fn borrowing_is_looked_at_before_it_runs() {
+    for (body, code, say) in [
+        ("value f(n: int) -> &str { let s = format!(\"{n}\"); &s }", "K056", "`s` ends before"),
+        ("value f(n: int) -> &str { &format!(\"{n}\") }", "K056", "nothing holds"),
+        ("value f(p: &mut P) -> &str { &p.n }", "K056", "borrows from `p`"),
+        ("value f(ps: [P]) -> int { var v = ps; let r: &P = &v[0]; push(&mut v, r); len(r.n) }", "K056", "`v` changes while `r`"),
+        ("value f(ps: [P]) -> int { var best: &P? = None; for p in ps { let c = P { n: \"x\", ..p }; best = Some(&c); } match best { Some(b) => len(b.n), None => 0 } }", "K056", "`c` ends before"),
+        ("value f(p: P) -> Q { Q { p: &p, v: &p.v } } value g(n: int) -> Q { let p = P { n: \"\", v: [n] }; f(p) }", "K056", "`p` ends before"),
+        ("value f(p: P) -> Q { Q { p: &p, v: &p.v } } value g(n: int) -> int { let q = f(P { n: \"\", v: [n] }); q.v[0] }", "K056", "nothing holds"),
+        ("value f(out: &mut [&str], s: str) { push(out, s); } value g(ps: [P]) -> [&str] { var o: [&str] = []; for p in ps { let s = format!(\"{}\", p.n); f(&mut o, s); } o }", "K056", "`s` ends before"),
+        ("value f(ps: [P]) -> int { var a = ps[0]; var r = &a.n; var n = 0; for i in 0..2 { n += len(r); a.n = \"zz\"; r = &a.n; } n }", "K056", "`a` changes while `r`"),
+        ("value f(j: Json) -> int { var j = j; let s = as_str(j[\"a\"]) ?? \"none\"; j = Json::Null; len(s) }", "K056", "`j` changes while `s`"),
+        ("value f(q: Q) -> int { q.p.v[0] = 3; 1 }", "K037", "leads to"),
+        ("value f(j: Json) -> Json { var j = j; j[\"a\"] = json!(3); j }", "K037", "part of a `Json`"),
+        ("value f(p: P) -> &str kept 4 { &p.n }", "K041", ""),
+        ("value R { r: &R? }", "K042", ""),
+    ] {
+        let text = format!("value P {{ n: str, v: [int] }} value Q {{ p: &P, v: &[int] }} {body}");
+        let mut files = run::sources(&[]).unwrap();
+        files.push(run::Source { name: "a.kin".into(), text });
+        let e = run::parse(&files).err().unwrap_or_else(|| panic!("{body} was accepted"));
+        assert!(e.contains(code) && e.contains(say), "{body}: {e}");
+    }
+    // a choice before the braces of an `if` is no shape
+    for body in ["value f(p: P) -> &[int] { if len(p.v) > MOST { &p.v } else { &p.v[1..] } } value MOST -> int { 3 }", "value f(q: Q) -> &str { &q.p.n } value g(p: P) -> &str { let q = Q { p: &p, v: &p.v }; f(q) }"] {
+        let text = format!("value P {{ n: str, v: [int] }} value Q {{ p: &P, v: &[int] }} {body}");
+        if let Err(e) = run::parse(&[run::Source { name: "a.kin".into(), text }]) {
+            panic!("{body}: {e}");
+        }
+    }
+}
+
+/// `as rust` uses a type that some Rust already has: no second definition, and nothing to convert at the border
+#[test]
+fn shapes_of_other_rust_are_used_as_they_are() {
+    const KIN: &str = "
+value Kind as rust \"crate::host::Kind\" { Plain, Wide { by: int, name: str }, Tall(f32) }
+value Row as rust \"crate::host::Row\" { count: int, small: u8, name: str, kinds: [Kind], }
+value Seen as rust \"crate::host::Other\" { row: &Row, at: int }
+value wider(r: Row, n: int) -> Row { Row { count: r.count + n, small: r.small + 1, name: r.name + \"!\", kinds: r.kinds } }
+value total(r: Row) -> int { r.count + sum(for k in r.kinds { match k { Kind::Plain => 1, Kind::Wide { by, .. } => by, Kind::Tall(x) => int(x) } }) }
+value looked(r: Row, k: Kind) -> bool { count(for x in r.kinds { x == k }) > 0 }
+value see(r: Row) -> Seen { Seen { row: &r, at: len(r.kinds) } }
+check here { must total(wider(Row { count: 2, small: 255, name: \"a\", kinds: [Kind::Tall(2.5)] }, 3)) == 7; }
+";
+    const HOST: &str = "
+mod host {
+    #[derive(Clone, Debug, PartialEq)] pub enum Kind { Tall(f32), Plain, Wide { by: i64, name: String } }
+    #[derive(Clone, Debug, PartialEq)] pub struct Row { pub count: usize, pub small: u8, pub name: String, pub kinds: Vec<Kind> }
+    #[derive(Clone, Debug, PartialEq)] pub struct Other<'a> { pub row: &'a Row, pub at: u32 }
+}
+#[test] fn there() {
+    let r = host::Row { count: 4, small: 255, name: \"r\".into(), kinds: vec![host::Kind::Plain, host::Kind::Wide { by: 5, name: \"w\".into() }] };
+    assert_eq!(total(&r), 10);
+    let w = wider(&r, 2);
+    assert_eq!((w.count, w.small, &w.name[..]), (6, 0, \"r!\"));
+    assert!(looked(&r, &host::Kind::Plain) && !looked(&r, &host::Kind::Tall(1.0)));
+    assert_eq!(see(&r), host::Other { row: &r, at: 2 });
+}
+";
+    let files = [run::Source { name: "a.kin".into(), text: KIN.into() }];
+    let p = run::parse(&files).unwrap();
+    for plainly in [false, true] {
+        let text = if plainly { rust_out::export_plain(&files, true, false).unwrap() } else { rust_out::export(&p, true, false) };
+        assert!(!text.contains("pub struct Row") && !text.contains("pub enum Kind"), "{text}");
+        let dir = std::env::temp_dir().join(format!("kin-host-{plainly}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, exe) = (dir.join("out.rs"), dir.join(format!("out{}", std::env::consts::EXE_SUFFIX)));
+        std::fs::write(&src, text + HOST).unwrap();
+        let made = Command::new("rustc").args(["--test", "--edition", "2024", "-o"]).args([&exe, &src]).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let ran = Command::new(&exe).output().unwrap();
+        assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("2 passed"), "{}", String::from_utf8_lossy(&ran.stdout));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(rust_out::export_plug(&p, &["total"]).is_err());
+}

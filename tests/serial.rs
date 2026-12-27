@@ -4,20 +4,28 @@ use serde_json::Value as J;
 
 #[path = "serial/data.rs"]
 mod out;
+#[path = "serial/json.rs"]
+mod json;
 
 fn files() -> Vec<run::Source> {
     run::sources(&["tests/ok/data.kin".into()]).unwrap()
 }
 
-/// `KIN_WRITE=1 cargo test --test serial` writes the file again.
+fn loose() -> Vec<run::Source> {
+    run::sources(&["tests/ok/json.kin".into()]).unwrap()
+}
+
+/// `KIN_WRITE=1 cargo test --test serial` writes the files again.
 #[test]
-fn the_exported_file_is_up_to_date() {
-    let now = rust_out::export(&run::parse(&files()).unwrap(), true, false);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/serial/data.rs");
-    if std::env::var_os("KIN_WRITE").is_some() {
-        std::fs::write(path, &now).unwrap();
+fn the_exported_files_are_up_to_date() {
+    for (name, files) in [("data", files()), ("json", loose())] {
+        let now = rust_out::export(&run::parse(&files).unwrap(), true, false);
+        let path = format!("{}/tests/serial/{name}.rs", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("KIN_WRITE").is_some() {
+            std::fs::write(&path, &now).unwrap();
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n") == now, "{path} is old");
     }
-    assert!(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n") == now, "tests/serial/data.rs is old");
 }
 
 const SCENE: &str = "type = \"room\"\nseed = 9\ngain = 1e-3\nsize = [1, \"m\"]\ngrid = [[1, 2], [3, 255]]\n\n[best]\nname = \"c\"\nnote = \"é\\n\"\n\n[[lamp]]\nname = \"b\"\npower = 0.1\nat = [0, 1.5, -2.0]\n\n[[lamp]]\nname = \"a\"\ntags = [\"x\", \"y\"]\n";
@@ -37,6 +45,9 @@ const PIECES: [&str; 40] = [
     "", "0", "-1", "256", "1.5", "-0.0", "1e400", "9223372036854775808", "18446744073709551616", "4294967296", "null", "true", "\"x\"", "\"off\"", "\"kind\"", "\"name\"", "[]", "{}", "[1, 2]", "{\"level\": 1}", "\"lam", "\\u12", "\u{1}", "é", ",", ":", "=", "[", "]", "{", "}",
     "\"", "\n", "nan", "inf", "name = 1\n", "seed = 1\n", "[lamp]\n", "[[steps]]\n", "1979-05-27",
 ];
+
+/// A process runs one program at a time
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `count` texts made of `text` by a few changes each
 fn changed(text: &str, count: usize) -> Vec<String> {
@@ -72,6 +83,7 @@ fn changed(text: &str, count: usize) -> Vec<String> {
 
 #[test]
 fn both_say_the_same_about_changed_files() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let l = run::load(files(), &[]).unwrap();
     let k = l.program.index["told_all"];
     let (mut good, mut bad) = (0, Vec::new());
@@ -90,6 +102,29 @@ fn both_say_the_same_about_changed_files() {
     assert!((3000..40000).contains(&good), "{good} of 48000 could be read");
 }
 
+/// JSON without a shape: here it is a choice of Kinyras, there it is `serde_json::Value`
+#[test]
+fn both_say_the_same_about_json_without_a_shape() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let l = run::load(loose(), &[]).unwrap();
+    let k = l.program.index["told_all"];
+    let odd = r#"{"name": "a\u0000\ud83d\ude00", "more": [1, -1, 1.0, 1e3, -0.0, 0.1, 18446744073709551615, 9223372036854775807, 9223372036854775808, -9223372036854775808, 1e-320, "\t", null, {}, [], true], "size": {"b": 1, "a": 2, "b": 3}}"#;
+    let (mut good, mut bad) = (0, Vec::new());
+    for text in [odd, TEXTS[3], TEXTS[6]] {
+        let texts = changed(text, 6000);
+        let t = l.program.funcs[k].ret.clone();
+        let J::Array(here) = l.call(k, vec![texts.clone().into()], move |p| unsafe { data::to_json(&t, rt::world(), p) }).unwrap() else { panic!() };
+        for ((text, here), there) in texts.iter().zip(&here).zip(json::told_all(&texts)) {
+            good += there.starts_with(['{', '[', '"']) as usize;
+            if here.as_str() != Some(&there[..]) {
+                bad.push(format!("{text}\nhere:  {here}\nthere: {:?}", &there[..]));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} differ, such as\n{}", bad.len(), bad[..bad.len().min(8)].join("\n\n"));
+    assert!((1000..17000).contains(&good), "{good} of 18000 could be read");
+}
+
 #[test]
 fn what_cannot_be_read_or_written_is_refused() {
     for (text, code) in [
@@ -101,8 +136,13 @@ fn what_cannot_be_read_or_written_is_refused() {
         ("value f(t: str) -> int { let n: int = read_json(t)?; n }", "K052"),
         ("value f(t: str) -> str { let n = read_json(t); \"\" }", "K032"),
         ("value f(t: str) -> int! { let n = 3?; Ok(n) }", "K030"),
+        ("value A as data { n: &str } value f(t: str) -> A! { read_json(t) }", "K051"),
+        ("value A { n: int } value f(a: A) -> Json { to_json(a) }", "K051"),
+        ("value f(n: int) -> Json { json!({ n: 1 }) }", "K0"),
     ] {
-        let e = run::parse(&[run::Source { name: "a.kin".into(), text: text.into() }]).err().expect(text);
+        let mut files = run::sources(&[]).unwrap();
+        files.push(run::Source { name: "a.kin".into(), text: text.into() });
+        let e = run::parse(&files).err().expect(text);
         assert!(e.contains(code), "{text}: {e}");
     }
     // a library loaded while the program runs brings no serde

@@ -61,7 +61,7 @@ fn calls(e: &E, hot: bool, f: &mut impl FnMut(usize, bool)) {
 pub fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
     match &e.k {
         K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) | K::None | K::Block(..) => {}
-        K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) => f(a),
+        K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) | K::Lend(a, _) | K::Deref(a) => f(a),
         K::CompAt(a, b, _) | K::At(a, b, _) | K::Key(a, b, _) | K::Bin(_, a, b, _) | K::Fill(a, b) | K::Push(a, b) | K::Append(a, b) | K::Truncate(a, b) | K::SortBy(a, b) | K::Rng(a, b) => {
             f(a);
             f(b);
@@ -356,6 +356,8 @@ impl W<'_> {
             }
             K::Key(a, b, _) => self.many(41, &[a, b], k),
             K::Map(m, v) => { self.o.push(*m as u8); self.each(42, v, k); }
+            K::Lend(a, _) => self.many(43, &[a], k),
+            K::Deref(a) => self.many(44, &[a], k),
             K::Data(d, v) => {
                 self.o.push(*d as u8);
                 self.each(38, v, k);
@@ -389,6 +391,7 @@ impl W<'_> {
 /// Writes a type. A shape is written as a number made from its name and fields, not its index
 fn ty(t: &Type, shapes: &[u128], o: &mut Vec<u8>) {
     match t {
+        Type::Ref(t) => { o.push(b'&'); ty(t, shapes, o); }
         Type::Unit => o.push(b'u'),
         Type::Never => o.push(b'n'),
         Type::Bool => o.push(b'b'),

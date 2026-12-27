@@ -294,6 +294,7 @@ impl<'a> Tx<'a> {
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
             Ty::Str | Ty::Char => "str".into(),
+            Ty::Json => "Json".into(),
             Ty::Map(k, v) => format!("map<{}, {}>", self.say(k), self.say(v)),
             Ty::Set(k) => format!("set<{}>", self.say(k)),
             Ty::Res(t, e) => {
@@ -817,6 +818,17 @@ impl<'a> Tx<'a> {
                     }
                     return format!("{n}({})", self.pattern(&s.elems[0], &t));
                 }
+                if let Some(k) = self.json_kind(&s.path) {
+                    let t = match k {
+                        "Num" if matches!(s.elems[0], syn::Pat::Wild(_) | syn::Pat::Rest(_)) => return "Json::Num(_) | Json::Int(_) | Json::U64(_)".into(),
+                        "Bool" => Ty::Bool,
+                        "Str" => Ty::Str,
+                        "List" => Ty::List(Box::new(Ty::Json)),
+                        "Map" => Ty::Map(Box::new(Ty::Str), Box::new(Ty::Json)),
+                        _ => return self.own("a number of JSON on its own", p.span()).s,
+                    };
+                    return format!("Json::{k}({})", self.pattern(&s.elems[0], &t));
+                }
                 let Some((id, alt)) = self.alternative(&s.path) else {
                     return self.own("a pattern of a struct", p.span()).s;
                 };
@@ -881,6 +893,7 @@ impl<'a> Tx<'a> {
             Ty::F64 => "f64(0.0)".into(),
             Ty::Vec(_, n) => format!("[{}]", vec!["0.0"; *n].join(", ")),
             Ty::Str => "\"\"".into(),
+            Ty::Json => "Json::Null".into(),
             Ty::Map(..) => "map()".into(),
             Ty::Set(_) => "set()".into(),
             Ty::List(_) => "[]".into(),
@@ -1241,6 +1254,9 @@ impl<'a> Tx<'a> {
                 return X::new("None", want.filter(|t| matches!(t, Ty::Opt(_))).cloned().unwrap_or(Ty::Opt(Box::new(Ty::Unknown))));
             }
         }
+        if self.json_kind(&p.path) == Some("Null") {
+            return X::new("Json::Null", Ty::Json);
+        }
         if let Some((id, a)) = self.alternative(&p.path) {
             let t = Ty::Shape(id);
             for g in self.ts.gaps(id) {
@@ -1585,6 +1601,7 @@ impl<'a> Tx<'a> {
         let k = self.e(&i.index, if let Ty::Map(k, _) = &b.t { Some(&**k).filter(|k| k.known()) } else { None });
         let t = match &b.t {
             Ty::Map(_, t) => return X::new(format!("{s}[{}]", k.s), (**t).clone()),
+            Ty::Json => return X::new(format!("{s}[{}]", k.s), Ty::Json),
             Ty::List(t) | Ty::Arr(t, _) => (**t).clone(),
             Ty::Vec(..) => Ty::F32,
             Ty::No(f) => return self.gap(&f.clone(), i.span()),
@@ -1896,6 +1913,11 @@ impl<'a> Tx<'a> {
             return self.invoke_x(m, v);
         }
         let last = n.last().unwrap().clone();
+        // `.and_then(Value::as_f64)`
+        if v.len() == 1 && last.contains("s_") && self.ts.w.outside(&self.at, &n[..n.len() - 1], "serde_json", "Value") {
+            let name = q.path.segments.last().unwrap().ident.clone();
+            return self.json_method(&syn::parse_quote!(x.#name()), v.into_iter().next().unwrap(), &last);
+        }
         if n.len() == 2 && matches!(n[0].as_str(), "f32" | "f64" | "i32" | "u32" | "u8" | "u16" | "usize" | "i64" | "u64" | "Vec" | "Option" | "String" | "Clone" | "ToString" | "str" | "char" | "ToOwned" | "Into") {
             if last == "new" && n[0] == "String" {
                 return X::new("\"\"", Ty::Str);
@@ -2076,6 +2098,8 @@ impl<'a> Tx<'a> {
                 };
                 self.gathered(it, w)
             }
+            (_, "Bool" | "String" | "Array" | "Object" | "from") if args.len() == 1 && (self.json_kind(&p.path).is_some() || last == "from" && self.ts.w.outside(&self.at, &n[..n.len() - 1], "serde_json", "Value")) => self.json_made(&p.path, args[0], c.span()),
+            ("Map", "new" | "with_capacity") if self.ts.w.outside(&self.at, &n[..n.len() - 1], "serde_json", "Map") => X::new("map()", Ty::Map(Box::new(Ty::Str), Box::new(Ty::Json))),
             ("serde_json" | "toml", "from_str" | "to_string" | "to_string_pretty" | "from_slice" | "from_value" | "to_value" | "to_vec") => self.data_call(ty, last, c, want),
             ("char", "from") => {
                 let x = self.e(args[0], Some(&Ty::Int("u8")));
@@ -2200,7 +2224,7 @@ impl<'a> Tx<'a> {
                     ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else", Some(t)) => Some(res(t)),
                     _ => None,
                 };
-                let reads = matches!(r, syn::Expr::MethodCall(m) if ["parse", "map_err", "context", "with_context", "ok"].contains(&m.method.to_string().as_str()) && m.turbofish.is_none()) || matches!(r, syn::Expr::Call(c) if matches!(&*c.func, syn::Expr::Path(p) if p.path.segments.last().unwrap().ident == "from_str"));
+                let reads = matches!(r, syn::Expr::MethodCall(m) if ["parse", "map_err", "context", "with_context", "ok"].contains(&m.method.to_string().as_str()) && m.turbofish.is_none()) || matches!(r, syn::Expr::Call(c) if matches!(&*c.func, syn::Expr::Path(p) if p.path.segments.last().unwrap().ident == "from_str" || p.path.segments.last().unwrap().ident == "from_value"));
                 let w = match (w, n.as_str(), want, r) {
                     // `s.parse().ok().unwrap_or(0)`: an option
                     (Some(_), "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else", Some(t), syn::Expr::MethodCall(m)) if m.method == "ok" => Some(Ty::Opt(Box::new(t.clone()))),
@@ -2300,6 +2324,7 @@ impl<'a> Tx<'a> {
                     Some(g) => X::new(format!("match {} {{ {q} if {g} => true, _ => false, }}", x.s), Ty::Bool),
                 }
             }
+            "json" => self.json_text(m),
             "format" | "anyhow" | "eyre" => self.written(m.tokens.clone(), m.span()),
             "write" | "writeln" => {
                 let r = m.parse_body_with(|s: syn::parse::ParseStream| {
@@ -2355,7 +2380,6 @@ impl<'a> Tx<'a> {
                 X::new(format!("if !({c}) {{\n{}\nreturn Err({}); }}", v.join("\n"), x.s), Ty::Unit)
             }
             "include_str" | "include_bytes" | "env" | "option_env" => self.gap("files, processes, time", m.span()),
-            "json" => self.gap("serde", m.span()),
             _ => {
                 let made = self.ts.w.rules[self.ts.w.items[self.id].file].unfold(&n, m.tokens.clone());
                 match made.and_then(|t| syn::parse2::<Expr>(t).ok()) {

@@ -67,12 +67,13 @@ pub fn can(t: &Type, shapes: &[Shape]) -> Result<(), No> {
     match t {
         Type::Unit | Type::Never => no("there is no value to read or write".into(), "it gives nothing", "give it a value".into()),
         Type::Array(e, n) if *n > 32 => no(format!("files cannot hold {}", t.say(shapes)), "an array in a file has at most 32 items", format!("use a list: [{}]", e.say(shapes))),
-        Type::List(t) | Type::Opt(t) | Type::Array(t, _) => can(t, shapes),
+        Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => can(t, shapes),
         Type::Tuple(v) => v.iter().try_for_each(|t| can(t, shapes)),
         Type::Map(k, v) if **v != Type::Unit => if **k == Type::Str || k.whole() { can(v, shapes) } else {
             no(format!("files cannot hold {}", t.say(shapes)), "the names in a file are strings", format!("use map<str, {}>, or a list of pairs", v.say(shapes)))
         },
         Type::Map(k, _) => can(k, shapes),
+        Type::Shape(i) if shapes[*i].json() => Ok(()),
         Type::Shape(i) if shapes[*i].form.is_none() => {
             let n = &shapes[*i].name;
             if shapes[*i].tried() { no(format!("files cannot hold {n}"), "it says whether something worked", "take the answer out first".into()) } else { no(format!("`{n}` is not for files"), "only shapes that say so are read and written, because their names then stand in files", format!("value {n} as data {{ .. }}")) }
@@ -109,7 +110,7 @@ pub fn fits(s: &Shape, shapes: &[Shape]) -> Result<(), No> {
 pub fn given(t: &Type, shapes: &[Shape]) -> Vec<(usize, usize)> {
     fn look(t: &Type, shapes: &[Shape], seen: &mut Vec<usize>) {
         match t {
-            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => look(t, shapes, seen),
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => look(t, shapes, seen),
             Type::Tuple(v) => v.iter().for_each(|t| look(t, shapes, seen)),
             Type::Map(k, v) => [k, v].into_iter().for_each(|t| look(t, shapes, seen)),
             Type::Shape(i) if !seen.contains(i) => {
@@ -188,6 +189,7 @@ impl Serialize for At<'_> {
             x.end()
         };
         match self.t {
+            Type::Ref(_) => unreachable!("erased before machine code"),
             Type::Unit | Type::Never => s.serialize_unit(),
             Type::Bool => (self.get::<u8>() != 0).serialize(s),
             Type::Int => self.get::<i64>().serialize(s),
@@ -224,6 +226,17 @@ impl Serialize for At<'_> {
             Type::Tuple(v) => {
                 let mut o = 0;
                 row(s, v.iter().map(|e| { let a = self.on(e, o); o += size(e, &self.w.shapes); a }).collect())
+            }
+            Type::Shape(i) if self.w.shapes[*i].json() => {
+                let sh = &self.w.shapes[*i];
+                let a = &sh.choice[self.get::<i64>() as usize];
+                let at = || self.field(*i, a.fields.start);
+                match a.name.as_str() {
+                    "Null" => s.serialize_unit(),
+                    // a whole number too large for i64, by its bits
+                    "U64" => s.serialize_u64(at().get()),
+                    _ => at().serialize(s),
+                }
             }
             Type::Shape(i) => {
                 let sh = &self.w.shapes[*i];
@@ -271,6 +284,7 @@ impl<'de> DeserializeSeed<'de> for At<'_> {
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         use crate::tir::Small;
         match self.t {
+            Type::Ref(_) => unreachable!("erased before machine code"),
             Type::Unit | Type::Never => Ok(()),
             Type::Bool => bool::deserialize(d).map(|x| self.put(u32::from(x))),
             Type::Int => leaf::<i64, D>(self, d),
@@ -289,6 +303,7 @@ impl<'de> DeserializeSeed<'de> for At<'_> {
             Type::Array(_, n) => d.deserialize_tuple(*n, Whole(self)),
             Type::Opt(_) => d.deserialize_option(Whole(self)),
             Type::Tuple(v) => d.deserialize_tuple(v.len(), Whole(self)),
+            Type::Shape(i) if self.w.shapes[*i].json() => d.deserialize_any(Loose(self, *i)),
             Type::Shape(i) => {
                 let s = &self.w.shapes[*i];
                 let f = s.form.as_ref().unwrap();
@@ -299,6 +314,70 @@ impl<'de> DeserializeSeed<'de> for At<'_> {
             }
         }
     }
+}
+
+/// A `Json`, read as serde_json reads its `Value`
+struct Loose<'a>(At<'a>, usize);
+impl<'a> Loose<'a> {
+    /// The place of what this alternative holds
+    fn on(&self, name: &str) -> At<'a> {
+        let s = &self.0.w.shapes[self.1];
+        let n = s.choice.iter().position(|a| a.name == name).unwrap();
+        choose(self.0, n);
+        self.0.field(self.1, s.choice[n].fields.start.min(s.fields.len() - 1))
+    }
+}
+impl<'de> Visitor<'de> for Loose<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.on("Null");
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        self.visit_unit()
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        self.0.deserialize(d)
+    }
+    fn visit_bool<E: de::Error>(self, x: bool) -> Result<(), E> {
+        self.on("Bool").put(u32::from(x));
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, x: i64) -> Result<(), E> {
+        self.on("Int").put(x);
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, x: u64) -> Result<(), E> {
+        self.on(if i64::try_from(x).is_ok() { "Int" } else { "U64" }).put(x);
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> Result<(), E> {
+        if !x.is_finite() { return self.visit_unit(); }
+        self.on("Num").put(x);
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, x: &str) -> Result<(), E> {
+        unsafe { put_text(x, self.on("Str").p) };
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<(), A::Error> {
+        Whole(self.on("List")).visit_seq(a)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<(), A::Error> {
+        Whole(self.on("Map")).visit_map(a)
+    }
+}
+/// A `Json` for the host
+pub unsafe fn loose(t: &Type, w: &World, p: *const u8) -> serde_json::Value {
+    serde_json::to_value(At { t, w, given: &Given::new(), p: p.cast_mut() }).unwrap_or_default()
+}
+/// A `Json` from the host
+pub unsafe fn loosen(j: &serde_json::Value, t: &Type, w: &World, p: *mut u8) {
+    // every value of serde_json fits
+    let _ = At { t, w, given: &Given::new(), p }.deserialize(j);
 }
 
 /// Everything but shapes
@@ -689,7 +768,7 @@ impl<'de, E: de::Error> VariantAccess<'de> for Chosen<E> {
 /// What machine code calls: which way (`Data`), the type read (`T!`) or written, the places of the value or text and of the defaults, the place of the answer
 pub extern "C" fn data(way: i64, t: *const Type, args: *const *const u8, out: *mut u8) {
     let w = rt::world();
-    let d = [Data::ReadJson, Data::ReadToml, Data::WriteJson, Data::WriteJsonPretty, Data::WriteToml][way as usize];
+    let d = [Data::ReadJson, Data::ReadToml, Data::WriteJson, Data::WriteJsonPretty, Data::WriteToml, Data::ToJson, Data::FromJson][way as usize];
     let t = unsafe { &*t };
     let from = unsafe { args.read() };
     let held = match t { Type::Shape(i) if d.reads() => &w.shapes[*i].fields[1].1, _ => t };
@@ -706,10 +785,13 @@ pub extern "C" fn data(way: i64, t: *const Type, args: *const *const u8, out: *m
         put_text("", out.add(8 + size(held, &w.shapes)));
     };
     if d.reads() {
-        let text = unsafe { text(from) };
         let at = At { t: held, w, given: &defaults, p: unsafe { out.add(8) } };
-        let r = if d == Data::ReadToml { at.deserialize(toml::Deserializer::new(text)).map_err(|e| e.to_string()) } else {
-            let mut x = serde_json::Deserializer::from_str(text);
+        let r = if d == Data::FromJson {
+            let i = w.shapes.iter().position(Shape::json).unwrap();
+            let j = unsafe { loose(&Type::Shape(i), w, from) };
+            at.deserialize(&j).map_err(|e| e.to_string())
+        } else if d == Data::ReadToml { at.deserialize(toml::Deserializer::new(unsafe { text(from) })).map_err(|e| e.to_string()) } else {
+            let mut x = serde_json::Deserializer::from_str(unsafe { text(from) });
             at.deserialize(&mut x).and_then(|()| x.end()).map_err(|e| e.to_string())
         };
         return match r { Ok(()) => done(held), Err(e) => failed(held, e) };
@@ -721,6 +803,10 @@ pub extern "C" fn data(way: i64, t: *const Type, args: *const *const u8, out: *m
             Ok(s) => { done(&Type::Str); put(8, &s) }
             Err(e) => failed(&Type::Str, e.to_string()),
         },
+        Data::ToJson => {
+            let i = w.shapes.iter().position(Shape::json).unwrap();
+            unsafe { loosen(&serde_json::to_value(at).unwrap(), &Type::Shape(i), w, out) }
+        }
         Data::WriteJsonPretty => put(0, &serde_json::to_string_pretty(&at).unwrap()),
         _ => put(0, &serde_json::to_string(&at).unwrap()),
     }

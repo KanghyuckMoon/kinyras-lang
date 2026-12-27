@@ -63,7 +63,9 @@ Strings, `HashMap` and `BTreeMap` (both become `map`, which is always in the ord
 
 - A `HashMap` is gone through in the order of its keys. Where the Rust went through it in the order of its hashes, that answer
   was never the same twice.
-- Values of types from other crates stay (`serde_json::Value`, `anyhow::Error` with its chain).
+- `serde_json::Value` becomes `Json`. Values of other types from other crates stay, such as `anyhow::Error` with its chain.
+- What a shape borrows (`&'a str`) becomes a copy, which is always right but can be slower. Where it matters, put `&` into the
+  Kinyras by hand. A shape that holds `&mut` stays.
 - It reads the source and guesses types on its own, without `rustc`. A type it cannot find is a reason to leave the item.
 - `u64` becomes `int`, which has a sign. Division and remainder are written so that the upper half still comes out right.
   Comparisons are not, and `u64::MAX` becomes the largest `int`.

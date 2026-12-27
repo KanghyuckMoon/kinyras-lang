@@ -128,7 +128,9 @@ pub fn load_with(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mode, ve
 /// With `slow`, the machine code also tells where it is
 pub(crate) fn load_as(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mode, version: u128, store: Arc<Store>, slow: Option<&'static crate::slow::Watch>) -> Result<Loaded, String> {
     let t = Instant::now();
-    let program: &'static Program = Box::leak(Box::new(parse_with(&files, slow.is_some(), false)?));
+    let mut program = parse_with(&files, slow.is_some(), false)?;
+    crate::tir::erase(&mut program.shapes, &mut program.funcs);
+    let program: &'static Program = Box::leak(Box::new(program));
     let a = t.elapsed();
     let keys = key::keys(program, version);
     let step = if mode == Mode::Off { vec![false; program.funcs.len()] } else { keys.step.clone() };
@@ -137,8 +139,8 @@ pub(crate) fn load_as(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mod
     let mut world = rt::World {
         shapes: program.shapes.clone(), outside: vec![None; program.funcs.len()], params: program.funcs.iter().map(types).collect(), rets: program.funcs.iter().map(|f| f.ret.clone()).collect(),
         lent: program.funcs.iter().map(|f| (0..f.params.len()).filter(|i| f.params[*i].1).collect()).collect(),
-        gives: program.funcs.iter().map(|f| f.body.is_none() && f.ret.outside(&program.shapes, 0)).collect(),
-        takes: program.funcs.iter().map(|f| (0..f.params.len()).filter(|i| f.body.is_none() && f.locals[f.params[*i].0].ty.outside(&program.shapes, 0)).collect()).collect(), image,
+        gives: program.funcs.iter().map(|f| f.body.is_none() && f.ret.outside(&program.shapes)).collect(),
+        takes: program.funcs.iter().map(|f| (0..f.params.len()).filter(|i| f.body.is_none() && f.locals[f.params[*i].0].ty.outside(&program.shapes)).collect()).collect(), image,
     };
     for (n, f) in outside {
         if let Some(k) = program.index.get(*n) {

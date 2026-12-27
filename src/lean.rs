@@ -260,6 +260,14 @@ pub fn lean(f: &Func, all_funcs: &[Func]) -> Lean {
             l.moves.remove(&std::ptr::from_ref(e));
         });
     }
+    // nor while something borrows from it
+    let mut lent = HashSet::new();
+    each(body, &mut |e| if let K::Lend(a, _) = &e.k { each(a, &mut |x| if let K::Local(i) = &x.k { lent.insert(bottom(&under, *i)); }) });
+    if !lent.is_empty() {
+        each(body, &mut |e| if matches!(&e.k, K::Copy(a) if matches!(a.k, K::Local(k) if lent.contains(&bottom(&under, k)))) {
+            l.moves.remove(&std::ptr::from_ref(e));
+        });
+    }
     l.under = under;
     l
 }

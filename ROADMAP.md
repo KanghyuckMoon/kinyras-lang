@@ -20,6 +20,8 @@ used. If it is slower, the language is fixed first.
 - A converter from Rust (`from-rust`) that compares the answers of both and marks what could be computed in a better way
 - Reading and writing JSON and TOML (`as data`), and values that can fail (`T!`, `Result<T, E>` and `?`)
 - Strings that are built, taken apart and read (`format!`, `split`, `parse`), and maps and sets in the order of their keys
+- JSON without a fixed shape (`Json`), shapes and answers that borrow (`&T`) without lifetimes to write, and types of the Rust
+  around it (`as rust`)
 
 ## 1. Use exported Rust in a real product (in progress)
 Keep the Kinyras source as the original and ship the Rust that `kin rust` writes. It should run about as fast as Rust
@@ -27,8 +29,8 @@ written by hand, and a test should fail if the two ever drift apart.
 
 ## 2. Move more computations, one at a time
 - Start new computations in Kinyras
-- Add what they turn out to need. What blocks the most of our own Rust, in order: shapes that
-  borrow, data without a fixed shape, traits
+- Add what they turn out to need. What blocks the most of our own Rust now, in order: files and
+  time, traits, threads
 - Lay out data and handle several items at once automatically, to close the speed gap with Rust
 
 ## 3. Shaders

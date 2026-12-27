@@ -5,7 +5,7 @@
 //! single field `outside` is a struct of the shader's own.
 //!
 //! In a shader `int` has 32 bits. `sin`, `exp` and their like round as the GPU does, so answers agree closely, not to the bit.
-use crate::check::{Program, each, walk};
+use crate::check::{Program, each, each_in, walk};
 use crate::syntax::Op;
 use crate::tir::*;
 use std::collections::{BTreeSet, HashMap};
@@ -159,6 +159,44 @@ fn clamped(e: &E) -> Option<(&E, &E, &E)> {
     (same(x1, x) && same(x2, x) && same(lo, low) && same(hi, high)).then_some((x1, lo, hi))
 }
 
+/// Whether the first thing `v` does with an array of `n` places is to write all of them, in one loop. Then what it was made with is
+/// never read, and a GPU would still store it
+fn written_first(v: &[S], names: &mut BTreeSet<usize>, n: usize) -> Option<bool> {
+    fn told(s: &S, names: &BTreeSet<usize>) -> bool {
+        let mut yes = false;
+        each_in(s, &mut |e| yes |= matches!(&e.k, K::Local(i) if names.contains(i)));
+        yes
+    }
+    for s in v {
+        if !told(s, names) { continue; }
+        return match s {
+            S::Let(i, e) if matches!(&e.changed().unwrap_or(e).k, K::Local(_)) => {
+                // another name for it, or a copy that reads it
+                if !matches!(e.k, K::Mut(_)) { return Some(false); }
+                names.insert(*i);
+                continue;
+            }
+            S::Expr(E { k: K::Block(None, v, last), .. }) => match written_first(v, names, n) {
+                None if last.is_some() => Some(false),
+                None => continue,
+                x => x,
+            },
+            S::Range(i, a, b, v) if matches!((&a.k, &b.k), (K::I(0), K::I(k)) if *k == n as i64) => {
+                let whole = |s: &S| matches!(s, S::Set(E { k: K::At(a, at, _), .. }, x)
+                    if matches!(&a.k, K::Local(k) if names.contains(k)) && matches!(&bare(at).k, K::Local(k) if k == i)
+                        && !told(&S::Expr(x.clone()), names));
+                let mut v = v;
+                while let [S::Expr(E { k: K::Block(None, inner, None), .. })] = v.as_slice() { v = inner; }
+                let mut stops = false;
+                walk(&E::new(Type::Unit, K::Block(None, v.clone(), None)), &mut |s| stops |= matches!(s, S::Break | S::Continue | S::Leave(..) | S::Return(_)));
+                Some(!stops && v.iter().filter(|s| told(s, names)).count() == 1 && v.iter().any(whole))
+            }
+            _ => Some(false),
+        };
+    }
+    None
+}
+
 impl Out<'_> {
     fn no(&mut self, why: impl Into<String>) -> String {
         self.fail.get_or_insert(why.into());
@@ -166,10 +204,12 @@ impl Out<'_> {
     }
     fn ty(&mut self, t: &Type) -> String {
         match t {
+            Type::Ref(_) => self.no("it borrows"),
             Type::Unit | Type::Never => "void".into(),
             Type::Bool => "bool".into(),
             Type::Int | Type::Small(Small::I32) => "int".into(),
             Type::Small(Small::U32) => "uint".into(),
+            Type::Array(t, 4) if **t == Type::F32 => "float4".into(),
             Type::Array(t, n) => format!("Array<{}, {n}>", self.ty(t)),
             Type::F32 => "float".into(),
             Type::V2 => "float2".into(),
@@ -251,7 +291,7 @@ impl Out<'_> {
                 self.stmts(v);
                 if let Some(e) = last { self.end(e); }
             }
-            K::If(c, a, b) if e.ty != Type::Unit => {
+            K::If(c, a, b) if e.ty != Type::Unit && clamped(e).is_none() => {
                 let c = self.val(c);
                 self.line(&format!("if ({c})"));
                 self.body(|o| o.end(a));
@@ -352,7 +392,17 @@ impl Out<'_> {
     }
 
     fn stmts(&mut self, v: &[S]) {
-        v.iter().for_each(|s| self.stmt(s));
+        for (k, s) in v.iter().enumerate() {
+            if let S::Let(id, E { ty: Type::Array(_, n), k: K::Fill(..), .. }) = s {
+                if written_first(&v[k + 1..], &mut BTreeSet::from([*id]), *n as usize) == Some(true) {
+                    let t = self.ty(&self.p.funcs[self.f].locals[*id].ty);
+                    let n = self.local(*id);
+                    self.line(&format!("{t} {n};"));
+                    continue;
+                }
+            }
+            self.stmt(s);
+        }
     }
     fn stmt(&mut self, s: &S) {
         match s {
@@ -389,6 +439,9 @@ impl Out<'_> {
                     self.line(&format!("int {t} = {b};"));
                     t
                 };
+                if self.p.funcs[self.f].unroll.contains(i) {
+                    self.line("[unroll]");
+                }
                 self.looped(&format!("for (int {n} = {a}; {n} < {b}; {n}++)"), None, v);
             }
             S::While(c, v) => self.looped("while (true)", (!matches!(c.k, K::B(true))).then_some(c), v),
@@ -630,7 +683,7 @@ impl Out<'_> {
                 self.into(Some(&n), e);
                 n
             }
-            K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
+            K::Lend(..) | K::Deref(_) | K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
             K::Rng(..) | K::Rand(_) => self.no("it uses `rng`; hand the random numbers in"),
         }
     }
@@ -673,6 +726,8 @@ impl Out<'_> {
             Math::U32 => format!("uint({x})"),
             Math::I32 => format!("int({x})"),
             Math::FromBits => format!("asfloat({x})"),
+            // the bits of a number below 0 are a negative `int` here
+            Math::FloatBits => format!("asint({x})"),
             // an `int` has other bits here than on the CPU
             Math::Shl if v[0].ty != Type::Int => format!("({x} << ({y} & 31))"),
             Math::Shr if v[0].ty == Type::Small(Small::I32) => format!("int(uint({x}) >> ({y} & 31))"),

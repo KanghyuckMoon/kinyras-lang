@@ -252,6 +252,7 @@ impl Memo {
     fn write(&self, t: &Type, w: &World, p: *const u8, o: &mut Vec<u8>) -> bool {
         unsafe {
             match t {
+                Type::Ref(_) => unreachable!("erased before machine code"),
                 Type::Unit | Type::Never => true,
                 Type::Bool => { o.push(u8::from(p.read() != 0)); true }
                 Type::Str => {
@@ -343,6 +344,7 @@ impl Memo {
         }
         unsafe {
             match t {
+                Type::Ref(_) => unreachable!("erased before machine code"),
                 Type::Unit | Type::Never => {}
                 Type::Bool => p.cast::<u32>().write_unaligned(u32::from(take(from, 1)?[0])),
                 Type::Str => {

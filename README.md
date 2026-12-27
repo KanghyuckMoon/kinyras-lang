@@ -33,6 +33,8 @@ cargo build --release
 target/release/kin check examples/terrain.kin
 ```
 
+The command is called `kin`. It has nothing to do with [Kin](https://github.com/kin-lang/kin), a language in Kinyarwanda that has the same command and file ending.
+
 Building takes one to two minutes, once. Then the first run computes everything:
 
 ```
@@ -95,8 +97,8 @@ check the_highest_ball_wins {
 }
 ```
 
-If you know Rust, you can already read it. There are no borrows, lifetimes, modules or imports, and every value is
-passed as a copy. A mistake is reported with the place, the reason and a fix:
+If you know Rust, you can already read it. There are no lifetimes, modules or imports, and every value is
+passed as a copy unless you write `&`. A mistake is reported with the place, the reason and a fix:
 
 ```
 K030 ball.kin:1
@@ -165,14 +167,15 @@ machine code is slower than optimised Rust.
 What it costs:
 
 - **Rust is usually faster once it is built.** Kinyras has a quick compiler, not an optimising one. For final speed, export.
+- **Exported code that builds many short strings can take up to about 3.5 times as long** as Rust written by hand. Arithmetic does not have this cost.
 - Skipping helps when a computation has stages. If it is one long loop, an edit inside means running all of it again.
 - Kept results take disk space (`KIN_STORE=off` turns them off), and computing without a build takes more memory than Rust does.
 
 ## What is missing
 
 - Recursion, generics, methods of your own, and modules
-- Reading files, the network, graphics, windows: values in, values out (JSON and TOML text can be read and written). The rest has to come from a
-  host program written in Rust
+- Files, the time, the network, graphics, windows: values in, values out (JSON and TOML text can be read and written, also
+  without a known shape). The rest has to come from a host program written in Rust
 - Compute on the GPU by itself. Formulas can be exported to Slang for a shader, but buffers, textures and the start of the work
   are written in Slang by hand
 - Checking of physical units
@@ -196,7 +199,7 @@ up, from an afternoon to a month. [CONTRIBUTING.md](CONTRIBUTING.md) says how ch
 `syntax.rs` reads the text, `check.rs` resolves names and types into the tree in `tir.rs`, and `jit.rs` turns that into
 machine code with [Cranelift](https://cranelift.dev). `key.rs` gives every step a key made from its code, `memo.rs`
 decides what to run again, and `store.rs` keeps results on disk. `rust_out.rs` writes Rust, `plain.rs` makes it pleasant to read, and `slang_out.rs` writes Slang. `rt.rs` holds what machine
-code calls while running, `par.rs` spreads `for par` over the cores, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
+code calls while running, `par.rs` spreads `for par` over the cores, `text.rs` holds strings and maps, `lend.rs` refuses what outlives its borrower, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
 standard library.
 
 [`from-rust`](from-rust) is a program of its own: it turns existing Rust into Kinyras and compares the answers of both.
