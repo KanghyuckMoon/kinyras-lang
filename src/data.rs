@@ -1,6 +1,6 @@
 //! Between values and JSON. Used to exchange values with the host program and to show them.
 use crate::rt::{List, World, alloc, size, text, word};
-use crate::tir::{Shape, Type};
+use crate::tir::{Shape, Small, Type};
 use serde_json::Value as J;
 
 /// Turns the value at a place into JSON.
@@ -14,6 +14,7 @@ pub unsafe fn to_json(t: &Type, w: &World, p: *const u8) -> J {
             Type::Unit | Type::Never => J::Null,
             Type::Bool => J::Bool(p.read() != 0),
             Type::Int => J::from(p.cast::<i64>().read_unaligned()),
+            Type::Small(s) => J::from(s.wrap(i64::from(p.cast::<u32>().read_unaligned()))),
             Type::F32 => f(0),
             Type::F64 => J::from(p.cast::<f64>().read_unaligned()),
             Type::V2 => J::Array(vec![f(0), f(1)]),
@@ -24,10 +25,28 @@ pub unsafe fn to_json(t: &Type, w: &World, p: *const u8) -> J {
                 let s = size(e, &w.shapes);
                 J::Array((0..x.len as usize).map(|i| to_json(e, w, x.ptr.add(i * s))).collect())
             }
+            Type::Array(e, n) => {
+                let s = size(e, &w.shapes);
+                J::Array((0..*n).map(|i| to_json(e, w, p.add(i * s))).collect())
+            }
             Type::Opt(e) => if p.read() == 0 { J::Null } else { to_json(e, w, p.add(4)) },
             Type::Tuple(v) => {
                 let mut o = 0;
                 J::Array(v.iter().map(|e| { let j = to_json(e, w, p.add(o)); o += size(e, &w.shapes); j }).collect())
+            }
+            // as serde writes an enum: "Name", { "Name": value }, { "Name": [..] } or { "Name": { .. } }
+            Type::Shape(i) if !w.shapes[*i].choice.is_empty() => {
+                let s = &w.shapes[*i];
+                let a = &s.choice[p.cast::<i64>().read_unaligned() as usize];
+                let at = |k: usize| s.fields[..k].iter().map(|f| size(&f.1, &w.shapes)).sum::<usize>();
+                let mut v: Vec<(String, J)> = a.fields.clone().map(|k| (s.short(k).to_string(), to_json(&s.fields[k].1, w, p.add(at(k))))).collect();
+                let inside = match (a.tuple, v.len()) {
+                    (false, 0) => return J::String(a.name.clone()),
+                    (true, 1) => v.remove(0).1,
+                    (true, _) => J::Array(v.into_iter().map(|x| x.1).collect()),
+                    _ => J::Object(v.into_iter().collect()),
+                };
+                J::Object([(a.name.clone(), inside)].into_iter().collect())
             }
             Type::Shape(i) => {
                 let mut o = 0;
@@ -48,6 +67,10 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
             Type::Unit | Type::Never => {}
             Type::Bool => p.cast::<u32>().write_unaligned(u32::from(j.as_bool().ok_or(format!("{at}: expected true or false"))?)),
             Type::Int => p.cast::<i64>().write_unaligned(j.as_i64().ok_or(format!("{at}: expected an integer"))?),
+            Type::Small(s) => {
+                let x = j.as_i64().filter(|x| s.wrap(*x) == *x).ok_or(format!("{at}: expected an integer that fits in {}", s.name()))?;
+                put_small(*s, x, p);
+            }
             Type::F32 => p.cast::<f32>().write_unaligned(num(j)?),
             Type::F64 => p.cast::<f64>().write_unaligned(j.as_f64().ok_or(format!("{at}: expected a number"))?),
             Type::V2 | Type::V3 => {
@@ -66,6 +89,13 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                 }
                 p.cast::<List>().write_unaligned(List { ptr: q, len: a.len() as i64, cap: a.len() as i64 });
             }
+            Type::Array(e, n) => {
+                let a = j.as_array().filter(|a| a.len() == *n).ok_or(format!("{at}: expected {n} items"))?;
+                let s = size(e, &w.shapes);
+                for (i, x) in a.iter().enumerate() {
+                    from_json(e, w, x, p.add(i * s), &format!("{at}[{i}]"))?;
+                }
+            }
             Type::Opt(e) => {
                 p.cast::<u32>().write_unaligned(u32::from(!j.is_null()));
                 if !j.is_null() {
@@ -78,6 +108,39 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                 for (k, (e, x)) in v.iter().zip(a).enumerate() {
                     from_json(e, w, x, p.add(o), &format!("{at}.{k}"))?;
                     o += size(e, &w.shapes);
+                }
+            }
+            Type::Shape(i) if !w.shapes[*i].choice.is_empty() => {
+                let s = &w.shapes[*i];
+                let (name, inside) = match j {
+                    J::String(n) => (n, &J::Null),
+                    J::Object(m) if m.len() == 1 => m.iter().next().unwrap(),
+                    _ => return Err(format!("{at}: expected an alternative of {}", s.name)),
+                };
+                let tag = s.choice.iter().position(|a| a.name == *name).ok_or(format!("{at}: `{}` has no alternative `{name}`", s.name))?;
+                let a = &s.choice[tag];
+                std::ptr::write_bytes(p, 0, size(t, &w.shapes));
+                p.cast::<i64>().write_unaligned(tag as i64);
+                // a string is a number here, and that of "" is not 0 in every run
+                let mut o = 0;
+                for (k, (_, e)) in s.fields.iter().enumerate() {
+                    if a.fields.contains(&k) {
+                        let (n, place) = (k - a.fields.start, format!("{at}.{}", s.fields[k].0));
+                        let x = match (a.tuple, a.fields.len()) {
+                            (true, 1) => Some(inside),
+                            (true, m) => inside.as_array().filter(|v| v.len() == m).map(|v| &v[n]),
+                            _ => inside.get(s.short(k)),
+                        };
+                        from_json(e, w, x.ok_or(format!("{place}: missing"))?, p.add(o), &place)?;
+                    } else if k > 0 {
+                        blank(e, w, p.add(o));
+                    }
+                    o += size(e, &w.shapes);
+                }
+                if let (false, Some(m)) = (a.tuple, inside.as_object()) {
+                    if let Some(x) = m.keys().find(|x| !a.fields.clone().any(|k| s.short(k) == x.as_str())) {
+                        return Err(format!("{at}: `{name}` has no field `{x}`"));
+                    }
                 }
             }
             Type::Shape(i) => {
@@ -102,6 +165,32 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
     }
 }
 
+/// Writes what a field of a choice holds while another alternative is chosen. The place is 0 already
+pub(crate) unsafe fn blank(t: &Type, w: &World, p: *mut u8) {
+    unsafe {
+        let all = |v: Vec<&Type>| {
+            let mut o = 0;
+            for e in v {
+                blank(e, w, p.add(o));
+                o += size(e, &w.shapes);
+            }
+        };
+        match t {
+            Type::Str => p.cast::<i64>().write_unaligned(word("")),
+            Type::Tuple(v) => all(v.iter().collect()),
+            Type::Array(e, n) => all(vec![&**e; *n]),
+            Type::Shape(i) => all(w.shapes[*i].fields.iter().map(|f| &f.1).collect()),
+            _ => {}
+        }
+    }
+}
+
+/// Writes a small integer as machine code does: its bits, filled up with zeros
+unsafe fn put_small(s: Small, x: i64, p: *mut u8) {
+    let bits = if s == Small::I32 { x as i32 as u32 } else { x as u32 };
+    unsafe { p.cast::<u32>().write_unaligned(bits) }
+}
+
 /// Reads the default of a shape as JSON, only when it is a literal.
 pub fn plain(e: &crate::syntax::Expr, s: &Shape) -> Option<J> {
     use crate::syntax::Kind;
@@ -110,6 +199,11 @@ pub fn plain(e: &crate::syntax::Expr, s: &Shape) -> Option<J> {
         Kind::Float(_, x) => J::from(*x),
         Kind::Bool(x) => J::from(*x),
         Kind::Str(x) => J::from(x.clone()),
+        Kind::Neg(a) => match &a.kind {
+            Kind::Int(x) => J::from(-x),
+            Kind::Float(_, x) => J::from(-x),
+            _ => return None,
+        },
         Kind::None => J::Null,
         Kind::List(v) => J::Array(v.iter().map(|e| plain(e, s)).collect::<Option<_>>()?),
         _ => return None,

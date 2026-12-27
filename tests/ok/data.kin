@@ -1,0 +1,104 @@
+// Shapes for files, what reading and writing give, failures, and the order of strings
+value Lamp as data { name: str, power: f32 = 1.5, at: v3 = [0.0, 1.0, 0.0], tags: [str] = [] omit, note: str? omit, }
+value Scene as data { type_name as "type": str, lamps as "lamp": [Lamp] = [], best: Lamp? = None, seed: u32 = 7, gain: f64 = 0.1, size: (int, str) = (3, "m"), grid: [[u8; 2]; 2] = [[1, 2], [3, 4]], }
+value Loose as data open names "kebab-case" { max_depth: int = 4, on_floor: bool, }
+value Mode as data names "snake_case" { Off, SoftLight, Level(f32), Pair(int, str), Box as "crate" { side as "s": f32, why: str? }, }
+value Step as data names "lowercase" tag "kind" { Wait, Move { by: v2, name: str?, mode: Mode }, }
+value Run as data { steps: [Step], }
+
+value scene(text: str) -> Scene! { read_toml(text) }
+value names(text: str) -> [str]! {
+    let s = scene(text)?;
+    if len(s.lamps) == 0 { return Err("no lamps"); }
+    Ok([for l in s.lamps { l.name }])
+}
+value power(text: str) -> f32! {
+    let l: Lamp = read_json(text)?;
+    Ok(l.power * 2.0)
+}
+value why(r: Scene!) -> str { match r { Ok(_) => "", Err(w) => w } }
+value lamp(name: str) -> Lamp { Lamp { name, note: None } }
+
+// Reads a text as one of the shapes and writes it again, or says what is wrong
+value Kinds as data { small: [u8] = [], wide: (i32, u32, u16)? = None, far: int = -1, real: f64 = 0.5, near: f32 = 0.25, yes: bool = true, more: [(str, f32?)] = [], nest: [[int]?] = [], m: [f32; 3] = [0.0; 3] omit, unit: Mode = Mode::Off, }
+value told(kind: int, text: str) -> str! {
+    if kind == 0 { let x: Scene = read_toml(text)?; return write_toml(x); }
+    if kind == 1 { let x: Run = read_toml(text)?; return write_toml(x); }
+    if kind == 2 { let x: Kinds = read_toml(text)?; return write_toml(x); }
+    if kind == 3 { let x: Scene = read_json(text)?; return Ok(write_json_pretty(x)); }
+    if kind == 4 { let x: Run = read_json(text)?; return Ok(write_json(x)); }
+    if kind == 5 { let x: Kinds = read_json(text)?; return Ok(write_json(x)); }
+    if kind == 6 { let x: [Mode] = read_json(text)?; return Ok(write_json_pretty(x)); }
+    let x: Loose = read_json(text)?;
+    Ok(write_json(x))
+}
+value told_all(kind: int, texts: [str]) -> [str] { [for t in texts { match told(kind, t) { Ok(x) => x, Err(why) => why } }] }
+
+check toml_goes_there_and_back {
+    let text = "type = \"room\"\nseed = 9\n\n[[lamp]]\nname = \"b\"\npower = 0.1\n\n[[lamp]]\nname = \"a\"\ntags = [\"x\", \"y\"]\n";
+    let Ok(s) = scene(text) else { must false; return; };
+    must s.seed == 9 && len(s.lamps) == 2 && s.lamps[0].power == 0.1 && s.lamps[1].power == 1.5 && s.lamps[1].tags == ["x", "y"];
+    must s.lamps[1].note.is_none() && s.best.is_none() && s.gain == 0.1 && s.size.1 == "m" && s.grid[1][0] == 3;
+    let Ok(out) = write_toml(s) else { must false; return; };
+    must out == "type = \"room\"\nseed = 9\ngain = 0.1\nsize = [3, \"m\"]\ngrid = [[1, 2], [3, 4]]\n\n[[lamp]]\nname = \"b\"\npower = 0.10000000149011612\nat = [0.0, 1.0, 0.0]\n\n[[lamp]]\nname = \"a\"\npower = 1.5\nat = [0.0, 1.0, 0.0]\ntags = [\"x\", \"y\"]\n";
+    must scene(out) == Ok(s);
+    must names(text) == Ok(["b", "a"]);
+    must names("type = \"room\"") == Err("no lamps");
+}
+check json_is_short_and_exact {
+    let l = Lamp { power: 0.1, tags: ["q\"\n"], ..lamp("é") };
+    must write_json(l) == "{\"name\":\"é\",\"power\":0.1,\"at\":[0.0,1.0,0.0],\"tags\":[\"q\\\"\\n\"]}";
+    must write_json(lamp("a")) == "{\"name\":\"a\",\"power\":1.5,\"at\":[0.0,1.0,0.0]}";
+    must write_json([1, 2]) == "[1,2]" && write_json((1, "a", 2.5)) == "[1,\"a\",2.5]";
+    must write_json_pretty(Loose { on_floor: true }) == "{\n  \"max-depth\": 4,\n  \"on-floor\": true\n}";
+    let back: Lamp! = read_json(write_json(l));
+    must back == Ok(l);
+    must power("{\"name\": \"a\", \"power\": 2}") == Ok(4.0);
+    let v: [(str, f32?)]! = read_json("[[\"a\", null], [\"b\", 2]]");
+    must v == Ok([("a", None), ("b", Some(2.0))]);
+}
+check what_is_wrong_is_said {
+    must why(scene("type = 3")) == "TOML parse error at line 1, column 8\n  |\n1 | type = 3\n  |        ^\ninvalid type: integer `3`, expected a string\n";
+    must why(scene("type = \"a\"\nsead = 3")) == "TOML parse error at line 2, column 1\n  |\n2 | sead = 3\n  | ^^^^\nunknown field `sead`, expected one of `type`, `lamp`, `best`, `seed`, `gain`, `size`, `grid`\n";
+    must power("{\"power\": 2}") == Err("missing field `name` at line 1 column 12");
+    must power("{\"name\": \"a\", \"name\": \"b\"}") == Err("duplicate field `name` at line 1 column 20");
+    must power("{\"name\": \"a\"} x") == Err("trailing characters at line 1 column 15");
+    must power("[]") == Err("invalid length 0, expected struct Lamp with 5 elements at line 1 column 2");
+    must power("[\"a\"]") == Ok(3.0);
+    let m: Mode! = read_json("\"on\"");
+    must m == Err("unknown variant `on`, expected one of `off`, `soft_light`, `level`, `pair`, `crate` at line 1 column 4");
+    let n: Mode! = read_json("{\"pair\": [1]}");
+    must n == Err("invalid length 1, expected tuple variant Mode::Pair with 2 elements at line 1 column 12");
+    let u: [u8]! = read_json("[1, 256]");
+    must u == Err("invalid value: integer `256`, expected u8 at line 1 column 7");
+    let o: Loose! = read_json("{\"on-floor\": true, \"other\": [1, {}]}");
+    must o == Ok(Loose { on_floor: true });
+}
+check choices_in_files {
+    let all = [Mode::Off, Mode::SoftLight, Mode::Level(0.5), Mode::Pair(1, "a"), Mode::Box { side: 2.0, why: None }];
+    let text = write_json(all);
+    must text == "[\"off\",\"soft_light\",{\"level\":0.5},{\"pair\":[1,\"a\"]},{\"crate\":{\"s\":2.0,\"why\":null}}]";
+    let back: [Mode]! = read_json(text);
+    must back == Ok(all);
+    let missing: Mode! = read_json("{\"crate\": {\"s\": 2}}");
+    must missing == Ok(all[4]);
+    let run = Run { steps: [Step::Wait, Step::Move { by: [1.0, 0.5], name: Some("n"), mode: Mode::Level(0.1) }] };
+    must write_json(run) == "{\"steps\":[{\"kind\":\"wait\"},{\"kind\":\"move\",\"by\":[1.0,0.5],\"name\":\"n\",\"mode\":{\"level\":0.1}}]}";
+    let again: Run! = read_json(write_json(run));
+    must again == Ok(run);
+    let toml: Run! = read_toml("[[steps]]\nby = [1, 0.5]\nmode = { level = 0.1 }\nname = \"n\"\nkind = \"move\"\n");
+    must toml == Ok(Run { steps: [run.steps[1]] });
+    let bad: Step! = read_json("{\"by\": [1, 2]}");
+    must matches!(bad, Err(_));
+}
+check strings_have_an_order {
+    must "a" < "b" && "B" < "a" && "ab" > "a" && "a" <= "a" && !("a" >= "é");
+    var v = [("b", 2, 0.5), ("a", 2, 1.0), ("a", 1, 3.0), ("a", 1, -1.0)];
+    sort_by(&mut v, |x| (x.0, x.1));
+    must v == [("a", 1, 3.0), ("a", 1, -1.0), ("a", 2, 1.0), ("b", 2, 0.5)];
+    sort(&mut v);
+    must v[0].2 == -1.0;
+    var w = ["pear", "fig", "apple"];
+    sort(&mut w);
+    must w == ["apple", "fig", "pear"];
+}

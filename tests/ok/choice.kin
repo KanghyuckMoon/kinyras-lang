@@ -1,0 +1,73 @@
+value Colour { Clear, Grey(f32), Mix { a: v3, b: v3, by: f32 }, Named(str), Many { list: [f32], more: (int, bool)? }, }
+value Side { Left, Right, Both }
+value Tree { Leaf(int), Node { side: Side, below: [Tree] }, }
+
+value light(c: Colour) -> f32 {
+    match c {
+        Colour::Clear => 0.0,
+        Colour::Grey(x) if x > 1.0 => 1.0,
+        Colour::Grey(x) => x,
+        Colour::Mix { a, b, by } => { let m = a * (1.0 - by) + b * by; (m.x + m.y + m.z) / 3.0 }
+        Colour::Named("white") => 1.0,
+        Colour::Named(_) => 0.5,
+        Colour::Many { list, more: Some((n, true)) } => list[n],
+        Colour::Many { list, .. } => sum(for x in list { x }),
+    }
+}
+value turn(s: Side) -> Side { match s { Side::Left => Side::Right, Side::Right => Side::Left, Side::Both => s } }
+value size_word(n: int) -> str {
+    match n { -1 | 0 => "none", 1..=9 => "few", 10..100 => "many", ..-1 => "wrong", _ => "too many" }
+}
+value both(a: Side, n: int?) -> int {
+    match (a, n) { (Side::Both, Some(x)) => x, (Side::Left | Side::Right, Some(x)) => -x, (_, None) => { return 7; } }
+}
+value first_leaf(all: [Tree]) -> int {
+    for t in all {
+        let Tree::Leaf(n) = t else { continue; };
+        return n;
+    }
+    -1
+}
+value count_sides(all: [Side]) -> (int, int) {
+    var l = 0;
+    var r = 0;
+    for s in all { match s { Side::Left => l += 1, Side::Right => r += 1, Side::Both => { l += 1; r += 1; } } }
+    (l, r)
+}
+value maybe(c: Colour) -> f32? { match c { Colour::Clear => None, Colour::Grey(x) => Some(x), _ => None } }
+value LIMIT -> int { 5 }
+value limited(n: int) -> bool { match n { LIMIT => true, _ => false } }
+value remade(n: int) -> [Colour] {
+    var out: [Colour] = [];
+    for i in 0..n {
+        push(&mut out, if i % 2 == 0 { Colour::Many { more: None, list: [for k in 0..i { f32(k) }] } } else { Colour::Grey(f32(i)) });
+    }
+    var one = out[0];
+    if let Colour::Many { list, .. } = one { one = Colour::Many { list: [f32(len(list))], more: Some((0, true)) }; }
+    push(&mut out, one);
+    out
+}
+value remembered(c: Colour, s: Side) -> f32 kept 8 { var a = 0.0; for i in 0..3 { a += light(c); } if s == Side::Left { a } else { -a } }
+
+check alternatives {
+    must light(Colour::Clear) == 0.0 && light(Colour::Grey(3.0)) == 1.0 && light(Colour::Grey(0.25)) == 0.25;
+    must light(Colour::Mix { by: 0.5, a: [0.0, 0.0, 0.0], b: [1.0, 1.0, 1.0] }) == 0.5;
+    must light(Colour::Named("white")) == 1.0 && light(Colour::Named("red")) == 0.5;
+    must light(Colour::Many { list: [1.0, 2.0, 4.0], more: Some((2, true)) }) == 4.0;
+    must light(Colour::Many { list: [1.0, 2.0, 4.0], more: Some((2, false)) }) == 7.0;
+    must turn(Side::Left) == Side::Right && turn(Side::Both) != Side::Left && int(Side::Both) == 2;
+    must Colour::Grey(1.0) != Colour::Clear && Colour::Named("") != Colour::Clear && Colour::Many { list: [1.0], more: None } == Colour::Many { list: [1.0], more: None };
+    must size_word(0) == "none" && size_word(9) == "few" && size_word(10) == "many" && size_word(100) == "too many" && size_word(-5) == "wrong";
+    must both(Side::Both, Some(3)) == 3 && both(Side::Left, Some(3)) == -3 && both(Side::Left, None) == 7;
+    let trees = [Tree::Node { side: Side::Left, below: [Tree::Leaf(1), Tree::Leaf(2)] }, Tree::Leaf(9)];
+    must first_leaf(trees) == 9 && first_leaf(trees[..1]) == -1;
+    must matches!(trees[0], Tree::Node { side: Side::Left | Side::Both, .. }) && !matches!(trees[1], Tree::Leaf(0..=8));
+    must count_sides([Side::Left, Side::Both, Side::Both]) == (3, 2);
+    must maybe(Colour::Grey(2.0)) == Some(2.0) && maybe(Colour::Clear).is_none();
+    must limited(5) && !limited(4);
+    must log2(8.0) == 3.0 && log2(f64(0.25)) == f64(-2.0);
+    let r = remade(5);
+    must len(r) == 6 && light(r[4]) == 6.0 && r[5] == Colour::Many { list: [0.0], more: Some((0, true)) } && r[3] == Colour::Grey(3.0);
+    must sum(for c in [Colour::Grey(0.5), Colour::Clear, Colour::Grey(0.5)] { remembered(c, Side::Left) + remembered(c, Side::Right) }) == 0.0;
+    must remembered(Colour::Grey(0.5), Side::Left) == 1.5;
+}

@@ -2,7 +2,7 @@
 use crate::Fail;
 use crate::syntax::*;
 use crate::tir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 type R<X> = Result<X, Fail>;
@@ -46,11 +46,26 @@ pub struct Checker {
     sigs: Vec<Sig>,
     index: HashMap<String, usize>,
     zero: HashMap<usize, bool>,
+    /// Writes `S::Line` before every line
+    lines: bool,
+    /// Calls stay calls: for Rust that people go on to edit. A value that takes `any` is made once for each set of types
+    plain: bool,
+    made: std::cell::RefCell<Vec<Made>>,
+}
+/// A value that takes `any`, for certain types
+struct Made {
+    of: String,
+    name: String,
+    lambda: Rc<Lambda>,
+    params: Vec<Type>,
+    ret: Type,
 }
 
 struct Fx<'a> {
     c: &'a Checker,
     locals: Vec<Local>,
+    pars: Vec<(Id, Id)>,
+    could: Vec<Id>,
     scope: Vec<(String, Bind)>,
     ret: Type,
     /// Where `return` goes in an inlined function: label and type
@@ -61,6 +76,19 @@ struct Fx<'a> {
     name: String,
 }
 
+/// Whether an expression gives the same when it is computed once more, at little cost
+fn pure(e: &E) -> bool {
+    match &e.k {
+        K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) => true,
+        K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Len(a) | K::Unwrap(a, _) => pure(a),
+        K::At(a, b, _) | K::CompAt(a, b, _) | K::Bin(_, a, b, _) => pure(a) && pure(b),
+        K::Math(_, v) | K::Vec(v) => v.iter().all(pure),
+        _ => false,
+    }
+}
+/// Names made by a pattern, what they stand for, and where they are written
+type Names = Vec<(Pat, E, Pos)>;
+
 const VECS: [&str; 3] = ["x", "y", "z"];
 
 fn size(b: &Block) -> usize {
@@ -69,8 +97,12 @@ fn size(b: &Block) -> usize {
             Kind::Neg(a) | Kind::Not(a) | Kind::Dot(a, _) | Kind::As(a, _) | Kind::Mut(a) => ex(a),
             Kind::Bin(_, a, b) | Kind::OrElse(a, b) | Kind::At(a, b) => ex(a) + ex(b),
             Kind::Call(_, v, _) | Kind::Tuple(v) | Kind::List(v) => v.iter().map(ex).sum(),
-            Kind::If(c, a, b) => (match &**c { Cond::Yes(e) => ex(e), Cond::Some(_, e) => ex(e) }) + size(a) + b.as_ref().map_or(0, size),
+            Kind::If(c, a, b) => (match &**c { Cond::Yes(e) => ex(e), Cond::Let(_, e) => ex(e) }) + size(a) + b.as_ref().map_or(0, size),
             Kind::Block(b) => size(b),
+            Kind::Match(e, v) => ex(e) + v.iter().map(|a| 1 + a.guard.as_ref().map_or(0, ex) + size(&a.body)).sum::<usize>(),
+            Kind::Is(e, _) => ex(e),
+            Kind::Try(e) => 4 + ex(e),
+            Kind::Pick(_, _, f) => match f { Fill::None => 0, Fill::Tuple(v) => v.iter().map(ex).sum(), Fill::Named(v) => v.iter().map(|x| ex(&x.1)).sum() },
             Kind::Shape(_, v, b) => v.iter().map(|x| ex(&x.1)).sum::<usize>() + b.as_ref().map_or(0, |b| ex(b)),
             Kind::Slice(..) | Kind::Gather(..) | Kind::Fill(..) | Kind::Lambda(..) => 1000,
             _ => 0,
@@ -83,16 +115,37 @@ fn size(b: &Block) -> usize {
     }).sum::<usize>() + b.last.as_ref().map_or(0, |e| ex(e))
 }
 
-pub fn program(files: &[(u16, Vec<Decl>)]) -> Result<Program, Vec<Fail>> {
-    let mut c = Checker { shapes: Vec::new(), shape_ix: HashMap::new(), sigs: Vec::new(), index: HashMap::new(), zero: HashMap::new() };
-    let all: Vec<&Decl> = files.iter().flat_map(|f| &f.1).collect();
+/// `lines` keeps where each line came from, for `kin slow`
+pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<Program, Vec<Fail>> {
+    let mut c = Checker { shapes: Vec::new(), shape_ix: HashMap::new(), sigs: Vec::new(), index: HashMap::new(), zero: HashMap::new(), lines, plain, made: Default::default() };
+    // every shape for files can be read, which gives `T!`. A default of such a shape is a value of its own, so that reading and writing can use it
+    let mut more: Vec<Decl> = vec![crate::syntax::tried(Pos::default(), Ty::Name("str".into()))];
+    for d in files.iter().flat_map(|f| &f.1) {
+        if d.name.ends_with('!') {
+            more.push(d.clone());
+        }
+        if d.data.is_none() {
+            continue;
+        }
+        more.push(crate::syntax::tried(d.pos, Ty::Name(d.name.clone())));
+        if let What::Shape(f) = &d.what {
+            for (p, e) in f {
+                let Some(e) = e else { continue };
+                let v = Value { params: Vec::new(), ret: Some(p.ty.clone()), life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: Some(Block { stmts: Vec::new(), last: Some(Box::new(e.clone())) }), same: None, same_said: true };
+                more.push(Decl { pos: d.pos, name: format!("{}.{}", d.name, p.name), what: What::Value(v), data: None });
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    more.retain(|d| !d.name.ends_with('!') || seen.insert(d.name.clone()));
+    let all: Vec<&Decl> = files.iter().flat_map(|f| &f.1).filter(|d| !d.name.ends_with('!')).chain(&more).collect();
     let mut bad = Vec::new();
     for d in &all {
-        if let What::Shape(_) = &d.what {
+        if let What::Shape(_) | What::Choice(_) = &d.what {
             if c.shape_ix.insert(d.name.clone(), c.shapes.len()).is_some() {
                 bad.push(Fail::new(d.pos, "K007", format!("`{}` is defined twice", d.name), "one name has one meaning", "remove one or rename it"));
             }
-            c.shapes.push(Shape { name: d.name.clone(), fields: Vec::new(), defaults: Vec::new() });
+            c.shapes.push(Shape { name: d.name.clone(), fields: Vec::new(), defaults: Vec::new(), choice: Vec::new(), form: None });
         }
     }
     for d in &all {
@@ -106,6 +159,53 @@ pub fn program(files: &[(u16, Vec<Decl>)]) -> Result<Program, Vec<Fail>> {
                     }
                     Err(e) => bad.push(e),
                 }
+            }
+        }
+    }
+    for d in &all {
+        if let What::Choice(v) = &d.what {
+            let i = c.shape_ix[&d.name];
+            let names: Vec<&str> = v.iter().map(|a| a.0.as_str()).collect();
+            c.shapes[i].fields.push((names.join(" | "), Type::Int));
+            c.shapes[i].defaults.push(None);
+            for (k, (name, tuple, fields)) in v.iter().enumerate() {
+                if names[..k].contains(&name.as_str()) {
+                    bad.push(Fail::new(d.pos, "K007", format!("`{}` has two alternatives named `{name}`", d.name), "one name has one meaning", "remove one or rename it"));
+                }
+                let from = c.shapes[i].fields.len();
+                for (n, t) in fields {
+                    match c.ty(t, d.pos) {
+                        Ok(t) => {
+                            c.shapes[i].defaults.push(Some(Expr { pos: d.pos, kind: blank(&t) }));
+                            c.shapes[i].fields.push((format!("{name}.{n}"), t));
+                        }
+                        Err(e) => bad.push(e),
+                    }
+                }
+                let to = c.shapes[i].fields.len();
+                c.shapes[i].choice.push(Alt { name: name.clone(), tuple: *tuple, fields: from..to });
+            }
+        }
+    }
+    for d in &all {
+        if let What::Shape(_) | What::Choice(_) = &d.what {
+            let i = c.shape_ix[&d.name];
+            if c.inside(i, i, &mut Vec::new()) {
+                bad.push(Fail::new(d.pos, "K042", format!("`{}` holds itself", d.name), "a value lies in one piece, so this one would have no end", format!("hold it in a list: [{}]", d.name)));
+            } else if let (What::Choice(_), Some(f)) = (&d.what, c.shapes[i].fields.iter().find(|f| f.1.outside(&c.shapes, 0))) {
+                bad.push(Fail::new(d.pos, "K039", format!("`{}` of `{}` holds an outside thing", f.0, d.name), "the other alternatives would need a number that stands for nothing", "keep the outside thing beside the choice"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        for d in all.iter().filter(|d| d.data.is_some()) {
+            let i = c.shape_ix[&d.name];
+            c.shapes[i].form = Some(crate::serial::form(&c.shapes[i], d.data.as_ref().unwrap()));
+        }
+        for d in all.iter().filter(|d| d.data.is_some()) {
+            let s = &c.shapes[c.shape_ix[&d.name]];
+            if let Err((what, why, fix)) = crate::serial::fits(s, &c.shapes) {
+                bad.push(Fail::new(d.pos, "K051", what, why, fix));
             }
         }
     }
@@ -174,7 +274,7 @@ pub fn program(files: &[(u16, Vec<Decl>)]) -> Result<Program, Vec<Fail>> {
                             c.zero.insert(k, true);
                         }
                     }
-                    let small = !out && !v.kept && !v.params.is_empty() && body.is_some_and(|b| open || size(b) < 60) && !name.contains('.');
+                    let small = !out && !v.kept && v.places.is_none() && !v.params.is_empty() && body.is_some_and(|b| open || !plain && size(b) < 60) && !name.contains('.');
                     let inline = small.then(|| {
                         Rc::new(Lambda { params: v.params.clone(), typed: true, ret: v.ret.as_ref().is_some_and(|t| *t != Ty::Name("any".into())).then(|| ret.clone()), body: Expr { pos: d.pos, kind: Kind::Block(body.unwrap().clone()) }, scope: Vec::new() })
                     });
@@ -205,9 +305,23 @@ pub fn program(files: &[(u16, Vec<Decl>)]) -> Result<Program, Vec<Fail>> {
             Ok(f) => funcs.push(f),
             Err(e) => {
                 bad.push(e);
-                funcs.push(Func { name: d.name.clone(), pos: d.pos, params: Vec::new(), ret: Type::Unit, kept: false, locals: Vec::new(), body: None });
+                funcs.push(Func { name: d.name.clone(), pos: d.pos, params: Vec::new(), ret: Type::Unit, kept: false, places: None, locals: Vec::new(), pars: Vec::new(), could: Vec::new(), body: None });
             }
         }
+    }
+    // the values made for certain types come after all others. Making one can ask for more
+    let (known, mut k) = (c.sigs.len(), 0);
+    while bad.is_empty() && k < c.made.borrow().len() {
+        let (name, of, l, params, ret) = { let m = &c.made.borrow()[k]; (m.name.clone(), m.of.clone(), m.lambda.clone(), m.params.clone(), m.ret.clone()) };
+        let Kind::Block(body) = &l.body.kind else { unreachable!() };
+        c.sigs.push(Sig { params: params.iter().map(|t| (t.clone(), false)).collect(), ret, inline: None, constant: None });
+        let d = Decl { pos: l.body.pos, name: of, what: What::Value(Value { params: l.params.clone(), ret: None, life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: None, same: None, same_said: true }), data: None };
+        match c.func(known + k, &d, Some(body), Vec::new()) {
+            Ok(f) => funcs.push(f),
+            Err(e) => bad.push(e),
+        }
+        c.index.insert(name, known + k);
+        k += 1;
     }
     if !bad.is_empty() {
         // several ways from the same text should not report the same mistake again and again
@@ -226,6 +340,22 @@ pub fn program(files: &[(u16, Vec<Decl>)]) -> Result<Program, Vec<Fail>> {
 fn opaque(pos: Pos, name: &str) -> Fail {
     Fail::new(pos, "K039", format!("the number inside `{name}` cannot be read, made or compared"), "the number of an outside thing differs on every run, so answers could change", "pass it to an outside value and get back the number you need")
 }
+/// What a field of an alternative that is not chosen holds
+fn blank(t: &Type) -> Kind {
+    let zero = |n: usize| Kind::List(vec![Expr { pos: Pos::default(), kind: Kind::Float(0.0, 0.0) }; n]);
+    match t {
+        Type::Int | Type::Small(_) => Kind::Int(0),
+        Type::F32 | Type::F64 => Kind::Float(0.0, 0.0),
+        Type::Bool => Kind::Bool(false),
+        Type::Str => Kind::Str(String::new()),
+        Type::List(_) => zero(0),
+        Type::V2 | Type::V3 => zero(t.parts()),
+        Type::Opt(_) => Kind::None,
+        _ => Kind::Zero,
+    }
+}
+/// The pattern that matches everything
+static ANY: Pat = Pat::Name(String::new());
 fn literal(e: &Expr) -> bool {
     match &e.kind {
         Kind::Int(_) | Kind::Float(..) | Kind::Bool(_) | Kind::Str(_) => true,
@@ -235,11 +365,115 @@ fn literal(e: &Expr) -> bool {
     }
 }
 
+/// A row for each side of `|` in its first pattern
+fn split<'a>(r: &[&'a Pat]) -> Vec<Vec<&'a Pat>> {
+    match r[0] {
+        Pat::Or(v) => v.iter().flat_map(|p| split(&[p].into_iter().chain(r[1..].iter().copied()).collect::<Vec<_>>())).collect(),
+        _ => vec![r.to_vec()],
+    }
+}
+
 impl Checker {
+    /// Whether shape `i` lies inside itself, not in a list
+    fn inside(&self, i: usize, me: usize, seen: &mut Vec<usize>) -> bool {
+        fn look(c: &Checker, t: &Type, me: usize, seen: &mut Vec<usize>) -> bool {
+            match t {
+                Type::Opt(t) | Type::Array(t, _) => look(c, t, me, seen),
+                Type::Tuple(v) => v.iter().any(|t| look(c, t, me, seen)),
+                Type::Shape(i) => *i == me || c.inside(*i, me, seen),
+                _ => false,
+            }
+        }
+        if seen.contains(&i) {
+            return false;
+        }
+        seen.push(i);
+        self.shapes[i].fields.iter().any(|f| look(self, &f.1, me, seen))
+    }
+    /// Every form a value of a type can have, with the types inside it. None where they cannot be counted
+    fn forms(&self, t: &Type) -> Option<Vec<(String, Vec<Type>)>> {
+        Some(match t {
+            Type::Bool => vec![("false".into(), vec![]), ("true".into(), vec![])],
+            Type::Opt(t) => vec![("None".into(), vec![]), ("Some".into(), vec![(**t).clone()])],
+            Type::Tuple(v) => vec![(String::new(), v.clone())],
+            Type::V2 | Type::V3 => vec![(String::new(), vec![Type::F32; t.parts()])],
+            Type::Shape(i) if !self.shapes[*i].choice.is_empty() => {
+                let s = &self.shapes[*i];
+                s.choice.iter().map(|a| (a.name.clone(), s.fields[a.fields.clone()].iter().map(|f| f.1.clone()).collect())).collect()
+            }
+            _ => return None,
+        })
+    }
+    /// The row for values whose first one has form `name` with `n` values inside, if the row can match them
+    fn narrow<'a>(&self, r: &[&'a Pat], t: &Type, name: &str, n: usize) -> Option<Vec<&'a Pat>> {
+        let mut v: Vec<&Pat> = match r[0] {
+            Pat::Name(_) => vec![&ANY; n],
+            Pat::Tuple(v) => v.iter().collect(),
+            Pat::None if name == "None" => vec![],
+            Pat::Some(p) if name == "Some" => vec![&**p],
+            Pat::Is(e) if matches!(e.kind, Kind::Bool(b) if b.to_string() == name) => vec![],
+            Pat::Pick(_, _, a, f, _) if *a == name => {
+                let Type::Shape(i) = t else { unreachable!() };
+                let s = &self.shapes[*i];
+                let a = s.choice.iter().find(|a| a.name == name).unwrap();
+                a.fields.clone().map(|k| f.iter().find(|x| x.0 == s.short(k)).map_or(&ANY, |x| &x.1)).collect()
+            }
+            _ => return None,
+        };
+        v.extend(&r[1..]);
+        Some(v)
+    }
+    /// A value that no row of patterns matches, if there is one: one text for each of the types
+    fn missing(&self, rows: &[Vec<&Pat>], types: &[Type]) -> Option<Vec<String>> {
+        let Some((t, rest)) = types.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        let rows: Vec<Vec<&Pat>> = rows.iter().flat_map(|r| split(r)).collect();
+        let Some(forms) = self.forms(t) else {
+            let any: Vec<Vec<&Pat>> = rows.iter().filter(|r| matches!(r[0], Pat::Name(_))).map(|r| r[1..].to_vec()).collect();
+            return self.missing(&any, rest).map(|v| ["_".to_string()].into_iter().chain(v).collect());
+        };
+        for (name, inner) in forms {
+            let n = inner.len();
+            let fit: Vec<Vec<&Pat>> = rows.iter().filter_map(|r| self.narrow(r, t, &name, n)).collect();
+            let all: Vec<Type> = inner.into_iter().chain(rest.iter().cloned()).collect();
+            if let Some(v) = self.missing(&fit, &all) {
+                let inside = &v[..n];
+                let mut say = if let Type::Shape(i) = t.clone() && !self.shapes[i].tried() { format!("{}::{name}", self.shapes[i].name) } else { name };
+                if n > 0 && matches!(t, Type::Shape(i) if !self.shapes[*i].tried()) && inside.iter().all(|x| x == "_") {
+                    say += "(..)";
+                } else if n > 0 {
+                    say += &format!("({})", inside.join(", "));
+                }
+                return Some([say].into_iter().chain(v[n..].iter().cloned()).collect());
+            }
+        }
+        None
+    }
+    /// Whether row `q` can match a value that no row before it matches. Numbers and words count as different unless they are the same `int`
+    fn used(&self, rows: &[Vec<&Pat>], q: &[&Pat], types: &[Type]) -> bool {
+        let Some((t, rest)) = types.split_first() else {
+            return rows.is_empty();
+        };
+        let rows: Vec<Vec<&Pat>> = rows.iter().flat_map(|r| split(r)).collect();
+        split(q).iter().any(|q| match self.forms(t) {
+            Some(forms) => forms.into_iter().any(|(name, inner)| {
+                let Some(q) = self.narrow(q, t, &name, inner.len()) else { return false };
+                let fit: Vec<Vec<&Pat>> = rows.iter().filter_map(|r| self.narrow(r, t, &name, inner.len())).collect();
+                self.used(&fit, &q, &inner.into_iter().chain(rest.iter().cloned()).collect::<Vec<_>>())
+            }),
+            None => {
+                let same = |a: &Pat| matches!(a, Pat::Name(_)) || matches!((a, q[0]), (Pat::Is(a), Pat::Is(b)) if matches!((&a.kind, &b.kind), (Kind::Int(a), Kind::Int(b)) if a == b));
+                let fit: Vec<Vec<&Pat>> = rows.iter().filter(|r| same(r[0])).map(|r| r[1..].to_vec()).collect();
+                self.used(&fit, &q[1..], rest)
+            }
+        })
+    }
     fn ty(&self, t: &Ty, pos: Pos) -> R<Type> {
         Ok(match t {
             Ty::List(t) => Type::List(Box::new(self.ty(t, pos)?)),
             Ty::Opt(t) => Type::Opt(Box::new(self.ty(t, pos)?)),
+            Ty::Array(t, n) => Type::Array(Box::new(self.ty(t, pos)?), *n as usize),
             Ty::Tuple(v) => Type::Tuple(v.iter().map(|t| self.ty(t, pos)).collect::<R<_>>()?),
             Ty::Name(n) => match n.as_str() {
                 "bool" => Type::Bool,
@@ -249,12 +483,13 @@ impl Checker {
                 "v2" => Type::V2,
                 "v3" => Type::V3,
                 "str" | "String" => Type::Str,
-                _ => match self.shape_ix.get(n) {
-                    Some(i) => Type::Shape(*i),
-                    None => {
+                _ => match (self.shape_ix.get(n), Small::named(n)) {
+                    (Some(i), _) => Type::Shape(*i),
+                    (_, Some(s)) => Type::Small(s),
+                    _ => {
                         let mut all: Vec<String> = self.shape_ix.keys().cloned().collect();
-                        all.extend(["bool", "int", "f32", "f64", "v2", "v3", "str"].map(String::from));
-                        return Err(Fail::new(pos, "K005", format!("there is no type named `{n}`"), "types are bool, int, f32, f64, v2, v3, str, [T], T?, (A, B) and the names of shapes", near(n, &all).map_or("write the shape first: value name { field: type }".into(), |y| format!("did you mean `{y}`?"))));
+                        all.extend(["bool", "int", "u8", "u16", "u32", "i32", "f32", "f64", "v2", "v3", "str"].map(String::from));
+                        return Err(Fail::new(pos, "K005", format!("there is no type named `{n}`"), "types are bool, int, u8, u16, u32, i32, f32, f64, v2, v3, str, [T], [T; n], T?, (A, B) and the names of shapes", near(n, &all).map_or("write the shape first: value name { field: type }".into(), |y| format!("did you mean `{y}`?"))));
                     }
                 },
             },
@@ -262,7 +497,7 @@ impl Checker {
     }
     fn func(&self, k: usize, d: &Decl, body: Option<&Block>, reads: Vec<String>) -> R<Func> {
         let sig = &self.sigs[k];
-        let mut f = Fx { c: self, locals: Vec::new(), scope: Vec::new(), ret: sig.ret.clone(), exits: Vec::new(), labels: 0, depth: 0, reads: (!reads.is_empty()).then_some(reads), name: d.name.clone() };
+        let mut f = Fx { c: self, locals: Vec::new(), pars: Vec::new(), could: Vec::new(), scope: Vec::new(), ret: sig.ret.clone(), exits: Vec::new(), labels: 0, depth: 0, reads: (!reads.is_empty()).then_some(reads), name: d.name.clone() };
         let mut params = Vec::new();
         if let What::Value(v) = &d.what {
             for (p, (t, inout)) in v.params.iter().zip(&sig.params) {
@@ -276,7 +511,7 @@ impl Checker {
             None => None,
             Some(b) => {
                 let want = sig.ret.clone();
-                let e = f.block(b, Some(&want), None)?;
+                let e = f.block(b, Some(&want), Vec::new())?;
                 Some(if want == Type::Unit {
                     e
                 } else {
@@ -289,7 +524,17 @@ impl Checker {
                 })
             }
         };
-        Ok(Func { name: d.name.clone(), pos: d.pos, params, ret: sig.ret.clone(), kept: matches!(&d.what, What::Value(v) if v.kept), locals: f.locals, body })
+        let (kept, places) = if let What::Value(v) = &d.what { (v.kept, v.places) } else { (false, None) };
+        if let Some(n) = places {
+            let no = |why: &str, fix: &str| Err(Fail::new(d.pos, "K041", format!("`{}` cannot remember its answers", d.name), why, fix));
+            if !(1..=1 << 24).contains(&n) {
+                return no("the number after `kept` is how many answers there is room for", "write a number from 1 to 16777216, for example kept 1024");
+            }
+            if params.is_empty() || params.iter().any(|p| p.1) || sig.ret == Type::Unit {
+                return no("an answer is looked up by the arguments, and must be the only thing the value gives", "take what it needs as plain parameters and return the answer");
+            }
+        }
+        Ok(Func { name: d.name.clone(), pos: d.pos, params, ret: sig.ret.clone(), kept, places, locals: f.locals, pars: f.pars, could: f.could, body })
     }
 }
 
@@ -315,6 +560,11 @@ impl Fx<'_> {
             (Type::Int | Type::F32, Type::F64) => "convert with f64(x)".into(),
             (Type::F64, Type::F32) => "convert with f32(x) (rounds to the nearest f32)".into(),
             (Type::F32 | Type::F64, Type::Int) => "convert with int(x) (drops the fraction)".into(),
+            (t, Type::Small(s)) if t.whole() => format!("convert with {0}(x) (keeps the lowest bits), or write the number where {0} is known", s.name()),
+            (Type::F32 | Type::F64, Type::Small(s)) => format!("convert with {}(x) (drops the fraction)", s.name()),
+            (Type::Small(_), Type::Int | Type::F32 | Type::F64) => format!("convert with {}(x)", self.say(want)),
+            (Type::Array(t, _), Type::List(u)) if t == u => "a list of all items: xs[..]".into(),
+            (Type::List(t), Type::Array(u, n)) if t == u => format!("an array is made where its type is known: [a, b, ..], [x; {n}] or [for i in 0..{n} {{ .. }}]"),
             (Type::Opt(_), t) if !matches!(t, Type::Opt(_)) => "x ?? fallback, or if let Some(v) = x { }".into(),
             (t, Type::Opt(u)) if t == &**u => "wrap it: Some(x)".into(),
             _ => format!("make it give {}", self.say(want)),
@@ -331,7 +581,18 @@ impl Fx<'_> {
         if let (K::I(x), Type::F64) = (&e.k, want) {
             return Ok(E::new(Type::F64, K::D(*x as f64)));
         }
+        if let (K::I(x), Type::Int, Type::Small(s)) = (&e.k, &e.ty, want) {
+            return self.whole(*x, *s, pos);
+        }
         self.wrong(pos, &e.ty, want)
+    }
+    /// A number written in the text, as a small integer
+    fn whole(&self, x: i64, s: Small, pos: Pos) -> R<E> {
+        if s.wrap(x) != x {
+            let (a, b) = s.ends();
+            return Err(Fail::new(pos, "K046", format!("{x} does not fit in {}", s.name()), format!("{} goes from {a} to {b}", s.name()), format!("use a wider type, or {}(int({x})) to keep the lowest bits", s.name())));
+        }
+        Ok(E::new(Type::Small(s), K::I(x)))
     }
     fn find(&self, n: &str) -> Option<Bind> {
         self.scope.iter().rev().find(|b| b.0 == n).map(|b| b.1.clone())
@@ -353,7 +614,6 @@ impl Fx<'_> {
             "windows" => Some("for i in 1..len(xs) { xs[i - 1], xs[i] }".into()),
             "find" | "position" => Some("first(for x in xs { if !condition { continue; } x })".into()),
             "size" => Some("len(xs)".into()),
-            "match" => Some("write it with if and else if".into()),
             "vec" => Some("[a, b] or [x; n]".into()),
             _ => near(n, &all).map(|y| format!("did you mean `{y}`?")),
         };
@@ -369,10 +629,37 @@ impl Fx<'_> {
         pre.push(S::Let(id, e));
         l
     }
+    /// The value of one field: numbers are computed at once, the rest stays where it is. With it, its place among the lines in `pre`,
+    /// or none if it is there already
+    fn early(&mut self, e: E, pre: &mut Vec<S>) -> (E, Option<usize>) {
+        if e.ty.flat() && !e.place() {
+            (self.once(e, pre), None)
+        } else {
+            (e, Some(pre.len()))
+        }
+    }
+    /// If one of the fields changes something, the order can be seen in the answer: then all of them are computed in the order written
+    fn in_order(&mut self, fields: Vec<(E, Option<usize>)>, pre: &mut Vec<S>) -> Vec<E> {
+        let seen = pre.iter().any(|s| matches!(s, S::Let(_, e) if changes(e))) || fields.iter().any(|x| changes(&x.0));
+        let mut out: Vec<E> = fields.into_iter().rev().map(|(e, at)| match at {
+            Some(at) if seen => {
+                let id = self.local("t", e.ty.clone());
+                let l = E::local(&e.ty, id);
+                pre.insert(at, S::Let(id, e));
+                l
+            }
+            _ => e,
+        }).collect();
+        out.reverse();
+        out
+    }
     fn expr(&mut self, x: &Expr, want: Option<&Type>) -> R<E> {
         let pos = x.pos;
         Ok(match &x.kind {
             Kind::Int(v) => {
+                if let Some(Type::Small(s)) = want {
+                    return self.whole(*v, *s, pos);
+                }
                 if want == Some(&Type::F32) { E::new(Type::F32, K::F(*v as f32)) } else if want == Some(&Type::F64) { E::new(Type::F64, K::D(*v as f64)) } else { E::new(Type::Int, K::I(*v)) }
             }
             Kind::Float(v, w) => if want == Some(&Type::F64) { E::new(Type::F64, K::D(*w)) } else { E::new(Type::F32, K::F(*v)) },
@@ -384,8 +671,14 @@ impl Fx<'_> {
             },
             Kind::Name(n) => return self.name(n, pos, want),
             Kind::Neg(a) => {
+                if let (Kind::Int(v), Some(Type::Small(s))) = (&a.kind, want) {
+                    return self.whole(-v, *s, pos);
+                }
                 let a = self.expr(a, want)?;
-                if !matches!(a.ty, Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3) {
+                if let Type::Small(s @ (Small::U8 | Small::U16 | Small::U32)) = a.ty {
+                    return Err(Fail::new(pos, "K030", format!("{} has no negative numbers", s.name()), "its smallest value is 0", format!("0 - x goes around, or convert first: -int(x), -i32(x)")));
+                }
+                if !matches!(a.ty, Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3) {
                     return self.wrong(pos, &a.ty, &Type::F32);
                 }
                 E::new(a.ty.clone(), K::Neg(Box::new(a)))
@@ -424,7 +717,8 @@ impl Fx<'_> {
                 let i = self.expr(i, Some(&Type::Int))?;
                 let i = self.fit(i, &Type::Int, pos)?;
                 match a.ty.clone() {
-                    Type::List(t) => E::new(*t, K::At(Box::new(a), Box::new(i), pos)),
+                    Type::Array(_, n) if matches!(i.k, K::I(k) if !(0..n as i64).contains(&k)) => return Err(Fail::new(pos, "K033", "there is no such item", format!("{} has items 0..={}", self.say(&a.ty), n - 1), "correct the number")),
+                    Type::List(t) | Type::Array(t, _) => E::new(*t, K::At(Box::new(a), Box::new(i), pos)),
                     Type::V2 | Type::V3 => {
                         let n = a.ty.parts();
                         match i.k {
@@ -438,16 +732,14 @@ impl Fx<'_> {
             }
             Kind::Slice(a, i, j) => {
                 let a = self.expr(a, None)?;
-                if !matches!(a.ty, Type::List(_)) {
-                    return self.wrong(pos, &a.ty, &Type::List(Box::new(Type::F32)));
-                }
+                let Some(t) = a.ty.item().cloned() else { return self.wrong(pos, &a.ty, &Type::List(Box::new(Type::F32))) };
                 let mut end = |e: &Option<Box<Expr>>| -> R<Option<Box<E>>> {
                     let Some(e) = e else { return Ok(None) };
                     let v = self.expr(e, Some(&Type::Int))?;
                     Ok(Some(Box::new(self.fit(v, &Type::Int, e.pos)?)))
                 };
                 let (i, j) = (end(i)?, end(j)?);
-                E::new(a.ty.clone(), K::Slice(Box::new(a), i, j, pos))
+                E::new(Type::List(Box::new(t)), K::Slice(Box::new(a), i, j, pos))
             }
             Kind::Tuple(v) => {
                 let wants: Vec<Option<Type>> = match want {
@@ -467,10 +759,13 @@ impl Fx<'_> {
             }
             Kind::List(v) => {
                 let elem = match want {
-                    Some(Type::List(t)) => Some((**t).clone()),
+                    Some(Type::List(t) | Type::Array(t, _)) => Some((**t).clone()),
                     Some(Type::V2 | Type::V3) => Some(Type::F32),
                     _ => None,
                 };
+                if let Some(Type::Array(_, n)) = want.filter(|t| !matches!(t, Type::Array(_, n) if *n == v.len())) {
+                    return Err(Fail::new(pos, "K030", format!("{} needs {n} items, found {}", self.say(want.unwrap()), v.len()), "the length is a part of the type", "match the count, or [x; n] for the same item everywhere"));
+                }
                 let listed = matches!(want, Some(Type::List(_)));
                 let mut out = Vec::new();
                 let mut elem = elem;
@@ -491,7 +786,9 @@ impl Fx<'_> {
                 let Some(elem) = elem else {
                     return Err(Fail::new(pos, "K032", "the type of this empty list is unknown", "nothing before it decides what goes in", "write the type: var xs: [f32] = [];"));
                 };
-                if !listed && elem == Type::F32 && (out.len() == 2 || out.len() == 3) {
+                if let Some(t @ Type::Array(..)) = want {
+                    E::new(t.clone(), K::List(out))
+                } else if !listed && elem == Type::F32 && (out.len() == 2 || out.len() == 3) {
                     E::new(if out.len() == 2 { Type::V2 } else { Type::V3 }, K::Vec(out))
                 } else if matches!(want, Some(Type::V2 | Type::V3)) {
                     return Err(Fail::new(pos, "K030", format!("{} needs {} numbers", self.say(want.unwrap()), want.unwrap().parts()), "the count differs", "match the count"));
@@ -501,11 +798,20 @@ impl Fx<'_> {
             }
             Kind::Fill(a, n) => {
                 let w = match want {
-                    Some(Type::List(t)) => Some((**t).clone()),
+                    Some(Type::List(t) | Type::Array(t, _)) => Some((**t).clone()),
                     Some(Type::V2 | Type::V3) => Some(Type::F32),
                     _ => None,
                 };
+                let a_pos = a.pos;
                 let a = self.expr(a, w.as_ref())?;
+                if let Some(t @ Type::Array(item, long)) = want {
+                    let k = self.expr(n, Some(&Type::Int))?;
+                    if !matches!(k.k, K::I(k) if k == *long as i64) {
+                        return Err(Fail::new(n.pos, "K030", format!("{} is filled with another count", self.say(t)), "the length is a part of the type", format!("write [x; {long}]")));
+                    }
+                    let a = self.fit(a, item, a_pos)?;
+                    return Ok(E::new(t.clone(), K::Fill(Box::new(self.own(a)), Box::new(k))));
+                }
                 if let (Kind::Int(n @ (2 | 3)), Type::F32, false) = (&n.kind, &a.ty, matches!(want, Some(Type::List(_)))) {
                     let mut pre = Vec::new();
                     let a = self.once(a, &mut pre);
@@ -517,6 +823,50 @@ impl Fx<'_> {
                 E::new(Type::List(Box::new(a.ty.clone())), K::Fill(Box::new(a), Box::new(n)))
             }
             Kind::Gather(g, l) => return self.gather(*g, l, pos, want),
+            Kind::Match(e, arms) => return self.matched(e, arms, want, pos),
+            Kind::Is(e, p) => {
+                let mut pre = Vec::new();
+                let e = self.subject(e, &mut pre)?;
+                let (mut when, mut names) = (Vec::new(), Vec::new());
+                self.test(p, e, pos, &mut when, &mut names)?;
+                if let Some((Pat::Name(n), ..)) = names.first() {
+                    return Err(Fail::new(pos, "K043", format!("`{n}` cannot be used outside `matches!`"), "`matches!` only says yes or no", "write _ or .., or use if let"));
+                }
+                wrap(pre, all_of(when, pos))
+            }
+            Kind::Pick(t, a, fill) => return self.pick(t, a, fill, pos),
+            Kind::Try(a) => {
+                let to = self.exits.last().map_or(Some(self.ret.clone()), |x| x.1.clone());
+                if !matches!(to, Some(Type::Shape(i)) if self.c.shapes[i].tried()) {
+                    return Err(Fail::new(pos, "K052", "`?` has nowhere to hand a failure on to", "it leaves the value with Err(..), so the value must give `T!`", format!("write `-> T!` after `{}`, or look at both sides: match e {{ Ok(x) => .., Err(why) => .. }}", self.name)));
+                }
+                let into = want.and_then(|t| self.c.shape_ix.get(&format!("{}!", self.say(t)))).map(|i| Type::Shape(*i));
+                let e = self.expr(a, into.as_ref())?;
+                if !matches!(e.ty, Type::Shape(i) if self.c.shapes[i].tried()) {
+                    return Err(Fail::new(pos, "K030", format!("`?` cannot be used on {}", self.say(&e.ty)), "it is only for a value that may have failed (T!)", if matches!(e.ty, Type::Opt(_)) { "let Some(x) = e else { return .. };" } else { "remove `?`" }));
+                }
+                let mut pre = Vec::new();
+                let e = self.once(e, &mut pre);
+                let id = if let K::Local(i) = e.k { i } else {
+                    let id = self.local("tried", e.ty.clone());
+                    self.locals[id].alias = Some(false);
+                    pre.push(S::Let(id, e));
+                    id
+                };
+                let mark = self.scope.len();
+                self.scope.push(("tried".into(), Bind::Local(id, false)));
+                let x = |kind| Expr { pos, kind };
+                let name = |n: &str| Box::new(x(Kind::Name(n.into())));
+                let arm = |a: &str, n: &str, body| Arm { pos, pat: Pat::Pick(pos, String::new(), a.into(), vec![("0".into(), Pat::Name(n.into()))], false), guard: None, body };
+                let arms = [
+                    arm("Ok", "got", Block { stmts: Vec::new(), last: Some(name("got")) }),
+                    arm("Err", "why", Block { stmts: vec![Stmt { pos, kind: Do::Return(Some(x(Kind::Call("Err".into(), vec![*name("why")], false)))) }], last: None }),
+                ];
+                let e = self.matched(&name("tried"), &arms, want, pos)?;
+                self.scope.truncate(mark);
+                wrap(pre, e)
+            }
+            Kind::Zero => zero(want.expect("the type of the field"), &self.c.shapes),
             Kind::Shape(n, v, base) => {
                 let Some(i) = self.c.shape_ix.get(n).copied() else {
                     let all: Vec<String> = self.c.shape_ix.keys().cloned().collect();
@@ -526,6 +876,9 @@ impl Fx<'_> {
                 if shape.opaque() {
                     return Err(opaque(pos, n));
                 }
+                if let Some(a) = shape.choice.first() {
+                    return Err(Fail::new(pos, "K034", format!("`{n}` is a choice"), "a value of it is one of its alternatives", format!("{n}::{}", a.name)));
+                }
                 let mut pre = Vec::new();
                 for (f, e) in v {
                     if !shape.fields.iter().any(|x| x.0 == *f) {
@@ -534,14 +887,13 @@ impl Fx<'_> {
                     }
                 }
                 // evaluated in the order written, so that the order of random numbers does not change
-                let mut got: HashMap<&str, E> = HashMap::new();
+                let mut got = Vec::new();
                 for (f, e) in v {
                     let t = &shape.fields.iter().find(|x| x.0 == *f).unwrap().1;
                     let a = self.expr(e, Some(t))?;
                     let a = self.fit(a, t, e.pos)?;
                     let a = self.own(a);
-                    let a = if a.ty.flat() && !a.place() { self.once(a, &mut pre) } else { a };
-                    got.insert(f, a);
+                    got.push(self.early(a, &mut pre));
                 }
                 let base = match base {
                     None => None,
@@ -551,6 +903,8 @@ impl Fx<'_> {
                         Some(self.once(b, &mut pre))
                     }
                 };
+                let got = self.in_order(got, &mut pre);
+                let mut got: HashMap<&str, E> = v.iter().map(|x| x.0.as_str()).zip(got).collect();
                 let (mut out, mut how) = (Vec::new(), Vec::new());
                 for ((f, t), d) in shape.fields.iter().zip(&shape.defaults) {
                     how.push(if got.contains_key(f.as_str()) { From::Given } else if base.is_some() { From::Base } else { From::Default });
@@ -572,15 +926,15 @@ impl Fx<'_> {
             Kind::If(c, a, b) => {
                 let mark = self.scope.len();
                 let mut pre = Vec::new();
-                let (c, bind) = self.cond(c, &mut pre)?;
+                let (c, names) = self.cond(c, &mut pre)?;
                 let a_pos = a.last.as_ref().map_or(pos, |e| e.pos);
                 // when the left side is None, the type is known from the right
                 let mut later = None;
                 if let (None, Some(b), Some(Kind::None)) = (want, b, a.last.as_ref().map(|e| &e.kind)) {
-                    later = Some(self.block(b, None, None)?.ty);
+                    later = Some(self.block(b, None, Vec::new())?.ty);
                 }
                 let want = want.or(later.as_ref());
-                let ea = self.block(a, want, bind)?;
+                let ea = self.block(a, want, names)?;
                 self.scope.truncate(mark);
                 let Some(b) = b else {
                     // an if without a value
@@ -590,10 +944,10 @@ impl Fx<'_> {
                     return Ok(wrap(pre, E::new(Type::Unit, K::If(Box::new(c), Box::new(ea), Box::new(E::unit())))));
                 };
                 let w = if matches!(ea.ty, Type::Never | Type::Unit) { want.cloned() } else { Some(ea.ty.clone()) };
-                let eb = self.block(b, w.as_ref(), None)?;
+                let eb = self.block(b, w.as_ref(), Vec::new())?;
                 let (mut ea, mut eb) = (ea, eb);
-                if ea.ty == Type::Int && eb.ty == Type::F32 {
-                    ea = self.fit(strip(ea), &Type::F32, a_pos)?;
+                if ea.ty == Type::Int && matches!(eb.ty, Type::F32 | Type::Small(_)) {
+                    ea = self.fit(strip(ea), &eb.ty, a_pos)?;
                 }
                 let ty = if ea.ty == Type::Never { eb.ty.clone() } else { ea.ty.clone() };
                 eb = self.fit(eb, &ty, b.last.as_ref().map_or(pos, |e| e.pos))?;
@@ -602,7 +956,7 @@ impl Fx<'_> {
                 }
                 wrap(pre, E::new(ty, K::If(Box::new(c), Box::new(ea), Box::new(eb))))
             }
-            Kind::Block(b) => return self.block(b, want, None),
+            Kind::Block(b) => return self.block(b, want, Vec::new()),
             Kind::Mut(_) => return Err(Fail::new(pos, "K035", "`&mut` is only used in calls", "a name cannot refer to another value", "keep the value in a var and pass it with f(&mut x)")),
             Kind::Lambda(..) => return Err(Fail::new(pos, "K035", "a |x| expression cannot be used here", "name it with let f = |x| expr;, or pass it to sort_by", "let f = |x| expr;")),
             Kind::As(a, t) => {
@@ -620,28 +974,258 @@ impl Fx<'_> {
                 _ => E::new(Type::F32, K::Math(Math::F32, vec![a])),
             },
             (Type::F64, Type::F32) => E::new(Type::F32, K::Math(Math::F32, vec![a])),
-            (Type::Int | Type::F32, Type::F64) => E::new(Type::F64, K::Math(Math::F64, vec![a])),
+            (Type::Small(_), Type::Int) => match a.k {
+                K::I(x) => E::new(Type::Int, K::I(x)),
+                _ => E::new(Type::Int, K::Math(Math::Int, vec![a])),
+            },
+            (Type::Small(_), Type::F32) => E::new(Type::F32, K::Math(Math::F32, vec![a])),
+            (Type::Shape(_), Type::Small(_)) => return self.convert(self.convert(a, &Type::Int, pos)?, t, pos),
+            (Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::Bool, Type::Small(s)) => match (&a.ty, &a.k) {
+                (x, K::I(k)) if x.whole() => E::new(t.clone(), K::I(s.wrap(*k))),
+                _ => E::new(t.clone(), K::Math(s.math(), vec![a])),
+            },
+            (Type::Int | Type::Small(_) | Type::F32, Type::F64) => E::new(Type::F64, K::Math(Math::F64, vec![a])),
+            // the number of the alternative, counted from 0
+            (Type::Shape(i), Type::Int) if !self.c.shapes[*i].choice.is_empty() && self.c.shapes[*i].fields.len() == 1 => E::new(Type::Int, K::Field(Box::new(a), 0)),
             (Type::F32 | Type::F64 | Type::Bool, Type::Int) => E::new(Type::Int, K::Math(Math::Int, vec![a])),
             _ => return self.wrong(pos, &a.ty, t),
         })
     }
-    /// Reads the pattern and prepares what it binds
-    fn cond(&mut self, c: &Cond, pre: &mut Vec<S>) -> R<(E, Option<(Pat, E, Pos)>)> {
+    /// The condition, and the names it makes when it holds
+    fn cond(&mut self, c: &Cond, pre: &mut Vec<S>) -> R<(E, Names)> {
         match c {
             Cond::Yes(e) => {
                 let c = self.expr(e, Some(&Type::Bool))?;
-                Ok((self.fit(c, &Type::Bool, e.pos)?, None))
+                Ok((self.fit(c, &Type::Bool, e.pos)?, Vec::new()))
             }
-            Cond::Some(p, e) => {
-                let a = self.expr(e, None)?;
-                let Type::Opt(t) = a.ty.clone() else {
+            Cond::Let(p, e) => {
+                let a = self.subject(e, pre)?;
+                if let (Pat::Some(_), false) = (p, matches!(a.ty, Type::Opt(_))) {
                     return Err(Fail::new(e.pos, "K030", format!("{} always has a value", self.say(&a.ty)), "`if let Some(..)` is only for a value that may be missing (T?)", "use a plain let"));
-                };
-                let a = self.once(a, pre);
-                let inner = E::new(*t, K::Unwrap(Box::new(a.clone()), e.pos));
-                Ok((E::new(Type::Bool, K::IsSome(Box::new(a))), Some((p.clone(), inner, e.pos))))
+                }
+                let (mut when, mut names) = (Vec::new(), Vec::new());
+                self.test(p, a, e.pos, &mut when, &mut names)?;
+                Ok((all_of(when, e.pos), names))
             }
         }
+    }
+    /// What patterns look at: something that can be read many times. A tuple written in place is not put together first
+    fn subject(&mut self, e: &Expr, pre: &mut Vec<S>) -> R<E> {
+        if let Kind::Tuple(v) = &e.kind {
+            let v = v.iter().map(|e| self.subject(e, pre)).collect::<R<Vec<E>>>()?;
+            return Ok(E::new(Type::Tuple(v.iter().map(|e| e.ty.clone()).collect()), K::Tuple(v)));
+        }
+        let a = self.expr(e, None)?;
+        Ok(self.once(a, pre))
+    }
+    /// Adds to `when` what must hold for `e` to match, in the order it must be looked at, and to `names` the names that the pattern makes
+    fn test(&mut self, p: &Pat, e: E, pos: Pos, when: &mut Vec<E>, names: &mut Names) -> R<()> {
+        let bad = |f: &Self, what: &str| Err(Fail::new(pos, "K030", format!("{what} cannot match {}", f.say(&e.ty)), "the pattern is for another type", "write a pattern of that type, or `_`"));
+        let yes = |k| E::new(Type::Bool, k);
+        let int = |k: i64| Box::new(E::new(Type::Int, K::I(k)));
+        match p {
+            Pat::Name(n) => if n != "_" {
+                if names.iter().any(|x| matches!(&x.0, Pat::Name(m) if m == n)) {
+                    return Err(Fail::new(pos, "K007", format!("the pattern makes `{n}` twice"), "one name has one meaning", "rename one, and compare them in a guard: if a == b"));
+                }
+                names.push((p.clone(), e, pos));
+            },
+            Pat::Tuple(v) => {
+                let parts: Vec<E> = match (&e.k, &e.ty) {
+                    (K::Tuple(x), _) => x.clone(),
+                    (_, Type::Tuple(t)) => t.iter().enumerate().map(|(k, t)| E::new(t.clone(), K::Field(Box::new(e.clone()), k))).collect(),
+                    (_, Type::V2 | Type::V3) => (0..e.ty.parts()).map(|k| E::new(Type::F32, K::Comp(Box::new(e.clone()), k))).collect(),
+                    _ => return bad(self, "a tuple"),
+                };
+                if parts.len() != v.len() {
+                    return Err(Fail::new(pos, "K030", format!("{} patterns cannot take apart {}", v.len(), self.say(&e.ty)), "there must be as many patterns as parts", "write _ for a part that does not matter"));
+                }
+                for (p, e) in v.iter().zip(parts) {
+                    self.test(p, e, pos, when, names)?;
+                }
+            }
+            Pat::Some(p) => {
+                let Type::Opt(t) = e.ty.clone() else { return bad(self, "Some(..)") };
+                when.push(yes(K::IsSome(Box::new(e.clone()))));
+                self.test(p, E::new(*t, K::Unwrap(Box::new(e), pos)), pos, when, names)?;
+            }
+            Pat::None => {
+                if !matches!(e.ty, Type::Opt(_)) {
+                    return bad(self, "None");
+                }
+                when.push(yes(K::Not(Box::new(yes(K::IsSome(Box::new(e)))))));
+            }
+            Pat::Is(x) => {
+                let a = self.expr(x, Some(&e.ty))?;
+                let a = self.fit(a, &e.ty, x.pos)?;
+                when.push(match a.k {
+                    K::B(true) => e,
+                    K::B(false) => yes(K::Not(Box::new(e))),
+                    _ => yes(K::Bin(Op::Eq, Box::new(e), Box::new(a), pos)),
+                });
+            }
+            Pat::Range(a, b, closed) => {
+                if !matches!(e.ty, Type::Int | Type::Small(_) | Type::F32 | Type::F64) {
+                    return bad(self, "a range");
+                }
+                for (x, op) in [(a, Op::Ge), (b, if *closed { Op::Le } else { Op::Lt })] {
+                    let Some(x) = x else { continue };
+                    let a = self.expr(x, Some(&e.ty))?;
+                    let a = self.fit(a, &e.ty, x.pos)?;
+                    when.push(yes(K::Bin(op, Box::new(e.clone()), Box::new(a), pos)));
+                }
+            }
+            Pat::Pick(at, t, a, fields, rest) => {
+                let (i, tag) = match e.ty {
+                    // `Ok(x)` and `Err(x)` are written without the name of the choice
+                    Type::Shape(i) if t.is_empty() && self.c.shapes[i].tried() => (i, usize::from(a == "Err")),
+                    _ if t.is_empty() => return bad(self, &format!("{a}(..)")),
+                    _ => self.alternative(t, a, *at)?,
+                };
+                if e.ty != Type::Shape(i) {
+                    return bad(self, &format!("{t}::{a}"));
+                }
+                let s = &self.c.shapes[i];
+                let alt = s.choice[tag].clone();
+                let all: Vec<(String, Type)> = alt.fields.clone().map(|k| (s.short(k).to_string(), s.fields[k].1.clone())).collect();
+                let list = all.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+                if let Some(f) = fields.iter().find(|f| !list.contains(&f.0)) {
+                    return Err(Fail::new(*at, "K005", format!("`{t}::{a}` has no field `{}`", f.0), format!("its fields are: {}", list.join(", ")), near(&f.0, &list).map_or("remove it here".into(), |y| format!("did you mean `{y}`?"))));
+                }
+                if let (false, Some(f)) = (rest, list.iter().find(|n| !fields.iter().any(|f| f.0 == **n))) {
+                    return Err(Fail::new(*at, "K034", format!("the pattern `{t}::{a}` does not mention `{f}`"), "a field left out by mistake should show", "name it, or write `..` for the rest"));
+                }
+                if s.choice.len() > 1 {
+                    when.push(yes(K::Bin(Op::Eq, Box::new(E::new(Type::Int, K::Field(Box::new(e.clone()), 0))), int(tag as i64), pos)));
+                }
+                for (n, p) in fields {
+                    let k = list.iter().position(|x| x == n).unwrap();
+                    self.test(p, E::new(all[k].1.clone(), K::Field(Box::new(e.clone()), alt.fields.start + k)), *at, when, names)?;
+                }
+            }
+            Pat::Or(v) => {
+                let mut any: Option<E> = None;
+                for p in v {
+                    let (mut w, mut n) = (Vec::new(), Vec::new());
+                    self.test(p, e.clone(), pos, &mut w, &mut n)?;
+                    if let Some((Pat::Name(n), ..)) = n.first() {
+                        return Err(Fail::new(pos, "K043", format!("`{n}` is made on one side of `|`"), "patterns joined with `|` make no names", "write _ or .., or one arm for each"));
+                    }
+                    let one = all_of(w, pos);
+                    any = Some(match any { None => one, Some(a) => yes(K::Bin(Op::Or, Box::new(a), Box::new(one), pos)) });
+                }
+                when.extend(any);
+            }
+        }
+        Ok(())
+    }
+    fn alternative(&self, t: &str, a: &str, pos: Pos) -> R<(usize, usize)> {
+        let choices: Vec<String> = self.c.shapes.iter().filter(|s| !s.choice.is_empty()).map(|s| s.name.clone()).collect();
+        let Some(i) = self.c.shape_ix.get(t).copied().filter(|i| !self.c.shapes[*i].choice.is_empty()) else {
+            return Err(Fail::new(pos, "K005", format!("there is no choice named `{t}`"), "`::` comes after a choice, written as value Name { One, Two }", near(t, &choices).map_or("write the choice first".into(), |y| format!("did you mean `{y}`?"))));
+        };
+        let all: Vec<String> = self.c.shapes[i].choice.iter().map(|a| a.name.clone()).collect();
+        match all.iter().position(|x| x == a) {
+            Some(k) => Ok((i, k)),
+            None => Err(Fail::new(pos, "K005", format!("`{t}` has no alternative `{a}`"), format!("it has: {}", all.join(", ")), near(a, &all).map_or("add it to the choice".into(), |y| format!("did you mean `{y}`?")))),
+        }
+    }
+    /// `Choice::Alternative { .. }`
+    fn pick(&mut self, t: &str, a: &str, fill: &Fill, pos: Pos) -> R<E> {
+        let (i, tag) = self.alternative(t, a, pos)?;
+        let s = self.c.shapes[i].clone();
+        let alt = &s.choice[tag];
+        let names: Vec<&str> = alt.fields.clone().map(|k| s.short(k)).collect();
+        let given: Vec<(String, &Expr)> = match fill {
+            Fill::None => Vec::new(),
+            Fill::Tuple(v) => v.iter().enumerate().map(|(k, e)| (k.to_string(), e)).collect(),
+            Fill::Named(v) => v.iter().map(|(n, e)| (n.clone(), e)).collect(),
+        };
+        let form = if names.is_empty() { format!("{t}::{a}") } else if alt.tuple { format!("{t}::{a}({})", vec![".."; names.len()].join(", ")) } else { format!("{t}::{a} {{ {} }}", names.iter().map(|n| format!("{n}: ..")).collect::<Vec<_>>().join(", ")) };
+        let fits = given.len() == names.len() && names.iter().all(|n| given.iter().any(|g| g.0 == *n));
+        if !fits {
+            return Err(Fail::new(pos, "K034", format!("`{t}::{a}` is not filled as it is declared"), if names.is_empty() { "it has no fields".to_string() } else { format!("its fields are: {}", names.join(", ")) }, form));
+        }
+        let mut pre = Vec::new();
+        let mut got = Vec::new();
+        // in the order written, as for a shape
+        for (n, e) in &given {
+            let k = alt.fields.start + names.iter().position(|x| x == n).unwrap();
+            let t = &s.fields[k].1;
+            let v = self.expr(e, Some(t))?;
+            let v = self.fit(v, t, e.pos)?;
+            let v = self.own(v);
+            got.push(self.early(v, &mut pre));
+        }
+        let got = self.in_order(got, &mut pre);
+        let mut got: HashMap<String, E> = given.into_iter().map(|x| x.0).zip(got).collect();
+        let (mut out, mut how) = (vec![E::new(Type::Int, K::I(tag as i64))], vec![From::Given]);
+        for (k, (_, t)) in s.fields.iter().enumerate().skip(1) {
+            let mine = alt.fields.contains(&k);
+            how.push(if mine { From::Given } else { From::Default });
+            out.push(if mine { got.remove(s.short(k)).unwrap() } else { zero(t, &self.c.shapes) });
+        }
+        Ok(wrap(pre, E::new(Type::Shape(i), K::Shape(out, how))))
+    }
+    fn matched(&mut self, e: &Expr, arms: &[Arm], want: Option<&Type>, pos: Pos) -> R<E> {
+        let mut pre = Vec::new();
+        let e = self.subject(e, &mut pre)?;
+        let mut tests = Vec::new();
+        for a in arms {
+            let (mut when, mut names) = (Vec::new(), Vec::new());
+            self.test(&a.pat, e.clone(), a.pos, &mut when, &mut names)?;
+            tests.push((when, names));
+        }
+        let rows = |n: usize| arms[..n].iter().filter(|a| a.guard.is_none()).map(|a| vec![&a.pat]).collect::<Vec<_>>();
+        if let Some(m) = self.c.missing(&rows(arms.len()), std::slice::from_ref(&e.ty)) {
+            let m = if m[0] == "_" { "any other value".into() } else { format!("`{}`", m[0]) };
+            return Err(Fail::new(pos, "K044", format!("this match does not say what to do with {m}"), "every value needs an arm. An arm with `if` may let a value through", "add the arm, or `_ => ..` at the end"));
+        }
+        if let Some(n) = (1..arms.len()).find(|n| !self.c.used(&rows(*n), &[&arms[*n].pat], std::slice::from_ref(&e.ty))) {
+            return Err(Fail::new(arms[n].pos, "K045", "this arm is never used", "the arms before it match every value it could. A small name in a pattern matches anything", "remove it, or correct the arm before it"));
+        }
+        // an arm that is only None learns its type from the others
+        let mut order: Vec<usize> = (0..arms.len()).collect();
+        if want.is_none() {
+            order.sort_by_key(|k| matches!(arms[*k].body.last.as_ref().map(|e| &e.kind), Some(Kind::None)));
+        }
+        let mut want = want.cloned();
+        let mut out: Vec<Option<(E, E)>> = arms.iter().map(|_| None).collect();
+        for k in order {
+            let (a, (mut when, names)) = (&arms[k], std::mem::take(&mut tests[k]));
+            if let Some(g) = &a.guard {
+                let mark = self.scope.len();
+                let mut lets = Vec::new();
+                for (p, e, pos) in &names {
+                    self.bind(p, false, e.clone(), *pos, &mut lets)?;
+                }
+                let c = self.expr(g, Some(&Type::Bool))?;
+                let c = self.fit(c, &Type::Bool, g.pos)?;
+                self.scope.truncate(mark);
+                when.push(wrap(lets, c));
+            }
+            let b = self.block(&a.body, want.as_ref(), names)?;
+            if want.is_none() && !matches!(b.ty, Type::Unit | Type::Never) {
+                want = Some(b.ty.clone());
+            }
+            out[k] = Some((all_of(when, a.pos), b));
+        }
+        let out: Vec<(E, E)> = out.into_iter().flatten().collect();
+        let ty = out.iter().map(|x| &x.1.ty).find(|t| **t != Type::Never).cloned().unwrap_or(Type::Never);
+        let mut all: Option<E> = None;
+        for ((when, b), a) in out.into_iter().zip(arms).rev() {
+            let b = self.fit(b, &ty, a.body.last.as_ref().map_or(a.pos, |e| e.pos))?;
+            let b = if matches!(ty, Type::Unit | Type::Never) { b } else { self.own(b) };
+            // every value has an arm, so the last one needs no question
+            all = Some(match all {
+                None => b,
+                Some(rest) => E::new(ty.clone(), K::If(Box::new(when), Box::new(b), Box::new(rest))),
+            });
+        }
+        let Some(all) = all else {
+            return Err(Fail::new(pos, "K044", "this match has no arms", "every value needs an arm", "add `_ => ..`"));
+        };
+        Ok(wrap(pre, all))
     }
     fn name(&mut self, n: &str, pos: Pos, want: Option<&Type>) -> R<E> {
         match self.find(n) {
@@ -662,7 +1246,7 @@ impl Fx<'_> {
         }
         if let Some(k) = self.c.index.get(n).copied() {
             let s = &self.c.sigs[k];
-            if let Some(e) = &s.constant {
+            if let Some(e) = s.constant.as_ref().filter(|_| !self.c.plain) {
                 let t = s.ret.clone();
                 let e = self.expr(&e.clone(), Some(&t))?;
                 return self.fit(e, &t, pos);
@@ -687,6 +1271,9 @@ impl Fx<'_> {
                 let s = &self.c.shapes[i];
                 if s.opaque() {
                     return Err(opaque(pos, &s.name));
+                }
+                if let Some(a) = s.choice.iter().find(|a| a.fields.clone().any(|k| s.short(k) == n)).or(s.choice.first()) {
+                    return Err(Fail::new(pos, "K005", format!("`{}` is a choice, so `{n}` may not be there", s.name), "only one of its alternatives has it", format!("match x {{ {}::{} {{ {n}, .. }} => .., _ => .. }}", s.name, a.name)));
                 }
                 match s.fields.iter().position(|f| f.0 == n) {
                     Some(k) => Ok(E::new(s.fields[k].1.clone(), K::Field(Box::new(a), k))),
@@ -722,13 +1309,17 @@ impl Fx<'_> {
         let hint = if compare { None } else { want.filter(|t| matches!(t, Type::V2 | Type::V3 | Type::F32)) };
         let vec_lit = |e: &Expr| matches!(e.kind, Kind::List(_));
         let (mut ea, mut eb);
-        if lit(a) && !lit(b) {
+        let small = |t: &Type| matches!(t, Type::Small(_));
+        if let Some(w) = want.filter(|t| !compare && small(t) && literal(a) && literal(b)) {
+            ea = self.expr(a, Some(w))?;
+            eb = self.expr(b, Some(w))?;
+        } else if lit(a) && !lit(b) {
             eb = self.expr(b, None)?;
-            ea = self.expr(a, Some(if matches!(eb.ty, Type::Int | Type::F64 | Type::Opt(_)) { &eb.ty } else { &Type::F32 }))?;
+            ea = self.expr(a, Some(if matches!(eb.ty, Type::Int | Type::Small(_) | Type::F64 | Type::Opt(_)) { &eb.ty } else { &Type::F32 }))?;
         } else {
             ea = self.expr(a, if vec_lit(a) { hint } else { None })?;
             let w = if lit(b) && matches!(ea.ty, Type::V2 | Type::V3) { Type::F32 } else { ea.ty.clone() };
-            eb = self.expr(b, (lit(b) || vec_lit(b) || matches!(b.kind, Kind::Call(..))).then_some(&w))?;
+            eb = self.expr(b, (lit(b) || vec_lit(b) || matches!(b.kind, Kind::Call(..)) || matches!((&b.kind, &w), (Kind::Fill(..), Type::Array(..)))).then_some(&w))?;
         }
         // a decimal literal is read as f64 if the other side is f64
         if ea.ty == Type::F64 && eb.ty != Type::F64 && literal(b) {
@@ -736,21 +1327,27 @@ impl Fx<'_> {
         } else if eb.ty == Type::F64 && ea.ty != Type::F64 && literal(a) {
             ea = self.expr(a, Some(&Type::F64))?;
         }
+        // so is a negative number beside an i32
+        if small(&ea.ty) && eb.ty == Type::Int && literal(b) {
+            eb = self.expr(b, Some(&ea.ty))?;
+        } else if small(&eb.ty) && ea.ty == Type::Int && literal(a) {
+            ea = self.expr(a, Some(&eb.ty))?;
+        }
         if ea.ty == Type::F32 && matches!(eb.k, K::I(_)) {
             eb = self.fit(eb, &Type::F32, b.pos)?;
         }
         if eb.ty == Type::F32 && matches!(ea.k, K::I(_)) {
             ea = self.fit(ea, &Type::F32, a.pos)?;
         }
-        let num = |t: &Type| matches!(t, Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3);
+        let num = |t: &Type| matches!(t, Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3);
         let ty = if compare {
             let ordered = matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge);
             if ea.ty != eb.ty {
-                let (t, p, w) = if ea.ty == Type::Int { (&ea.ty, a.pos, &eb.ty) } else { (&eb.ty, b.pos, &ea.ty) };
+                let (t, p, w) = if ea.ty.whole() && !(eb.ty.whole() && small(&ea.ty)) { (&ea.ty, a.pos, &eb.ty) } else { (&eb.ty, b.pos, &ea.ty) };
                 return self.wrong(p, t, w);
             }
-            if ordered && !matches!(ea.ty, Type::Int | Type::F32 | Type::F64) {
-                return Err(Fail::new(pos, "K030", format!("{} cannot be ordered", self.say(&ea.ty)), "only int, f32 and f64 can be compared this way", "to compare lengths, use length(v)"));
+            if ordered && !matches!(ea.ty, Type::Str | Type::Int | Type::Small(_) | Type::F32 | Type::F64) {
+                return Err(Fail::new(pos, "K030", format!("{} cannot be ordered", self.say(&ea.ty)), "only numbers and strings can be compared this way", "to compare lengths, use length(v)"));
             }
             if ea.ty.outside(&self.c.shapes, 0) {
                 return Err(opaque(pos, &self.say(&ea.ty)));
@@ -762,7 +1359,9 @@ impl Fx<'_> {
                 (x, y) if x == y && num(x) => x.clone(),
                 (v @ (Type::V2 | Type::V3), Type::F32) if matches!(op, Op::Mul | Op::Div) => v.clone(),
                 (Type::F32, v @ (Type::V2 | Type::V3)) if op == Op::Mul => v.clone(),
-                (Type::Int, y) if num(y) => return self.wrong(a.pos, &Type::Int, y),
+                (x, y) if small(x) && y.whole() => return self.wrong(a.pos, x, y),
+                (x, y) if x.whole() && num(y) => return self.wrong(a.pos, x, y),
+                (x, y) if small(y) && num(x) => return self.wrong(b.pos, y, &if *x == Type::F64 { Type::F64 } else { Type::F32 }),
                 (x, Type::Int) if num(x) => return self.wrong(b.pos, &Type::Int, &if *x == Type::F32 { Type::F32 } else { x.clone() }),
                 (x, y) => {
                     return Err(Fail::new(pos, "K030", format!("{} and {} cannot be combined like this", self.say(x), self.say(y)), "both sides must have the same type, or a vector is multiplied or divided by a number", "convert one side"));
@@ -801,21 +1400,30 @@ impl Fx<'_> {
                     self.bind(p, var, e, pos, out)?;
                 }
             }
+            _ => return Err(Fail::new(pos, "K044", "this pattern does not fit every value", "only names and tuples of names always fit", "use `if let`, `let .. else` or `match`")),
         }
         Ok(())
     }
-    fn block(&mut self, b: &Block, want: Option<&Type>, bind: Option<(Pat, E, Pos)>) -> R<E> {
+    fn block(&mut self, b: &Block, want: Option<&Type>, names: Names) -> R<E> {
         let mark = self.scope.len();
         let mut out = Vec::new();
-        if let Some((p, e, pos)) = bind {
+        for (p, e, pos) in names {
             self.bind(&p, false, e, pos, &mut out)?;
         }
         let mut never = false;
         for s in &b.stmts {
+            // a loop writes its own
+            if !matches!(s.kind, Do::For(_)) {
+                self.line(s.pos, &mut out);
+            }
             never |= self.stmt(s, &mut out)?;
         }
         let last = match &b.last {
             Some(e) => {
+                // a bare name must stay a place, so it gets no line
+                if !matches!(e.kind, Kind::Gather(..)) && !out.is_empty() || matches!(e.kind, Kind::Call(..) | Kind::Bin(..) | Kind::Shape(..)) {
+                    self.line(e.pos, &mut out);
+                }
                 let e = self.expr(e, want)?;
                 // places of values made inside are gone when the body ends
                 let e = if matches!(e.ty, Type::Unit) {
@@ -836,6 +1444,11 @@ impl Fx<'_> {
             }
         }
         Ok(E::new(ty, K::Block(None, out, last)))
+    }
+    fn line(&self, pos: Pos, out: &mut Vec<S>) {
+        if self.c.lines {
+            out.push(S::Line(pos));
+        }
     }
     /// Whether control never goes past this line
     fn stmt(&mut self, s: &Stmt, out: &mut Vec<S>) -> R<bool> {
@@ -862,15 +1475,16 @@ impl Fx<'_> {
                 }
                 self.bind(p, *var, v, pos, out)?;
             }
-            Do::LetSome(p, e, b) => {
-                let (c, bind) = self.cond(&Cond::Some(p.clone(), e.clone()), out)?;
-                let b2 = self.block(b, None, None)?;
+            Do::LetElse(p, e, b) => {
+                let (c, names) = self.cond(&Cond::Let(p.clone(), e.clone()), out)?;
+                let b2 = self.block(b, None, Vec::new())?;
                 if b2.ty != Type::Never {
                     return Err(Fail::new(pos, "K031", "`else` runs through to its end", "without a value the rest cannot continue", "end the else with continue, break or return"));
                 }
                 out.push(S::Expr(E::new(Type::Unit, K::If(Box::new(c), Box::new(E::unit()), Box::new(b2)))));
-                let (p, e, pos) = bind.unwrap();
-                self.bind(&p, false, e, pos, out)?;
+                for (p, e, pos) in names {
+                    self.bind(&p, false, e, pos, out)?;
+                }
             }
             Do::Set(p, op, v) => {
                 let place = self.expr(p, None)?;
@@ -885,7 +1499,7 @@ impl Fx<'_> {
                     None => self.expr(v, Some(&place.ty.clone()))?,
                     Some(op) => {
                         let v2 = self.expr(v, Some(if matches!(op, Op::Mul | Op::Div) && matches!(place.ty, Type::V2 | Type::V3) { &Type::F32 } else { &place.ty }))?;
-                        if v2.ty == Type::Int && place.ty != Type::Int {
+                        if v2.ty == Type::Int && !place.ty.whole() {
                             return self.wrong(v.pos, &v2.ty, &Type::F32);
                         }
                         let ok = v2.ty == place.ty || (v2.ty == Type::F32 && matches!(place.ty, Type::V2 | Type::V3) && matches!(op, Op::Mul | Op::Div));
@@ -899,10 +1513,11 @@ impl Fx<'_> {
                 let e = self.own(e);
                 out.push(S::Set(place, e));
             }
+            Do::For(l) if l.par => return Err(Fail::new(pos, "K040", "`for par` only makes lists", "a plain loop works by changing something outside it", "let xs = [for par x in .. { .. }];")),
             Do::For(l) => {
                 let mut body = Vec::new();
                 self.looped(l, pos, out, &mut body, |f, body| {
-                    let b = f.block(&l.body, None, None)?;
+                    let b = f.block(&l.body, None, Vec::new())?;
                     body.push(S::Expr(b));
                     Ok(())
                 })?;
@@ -910,9 +1525,9 @@ impl Fx<'_> {
             Do::While(c, b) => {
                 let endless = matches!(c, Cond::Yes(Expr { kind: Kind::Bool(true), .. }));
                 let mut pre = Vec::new();
-                let (c, bind) = self.cond(c, &mut pre)?;
+                let (c, names) = self.cond(c, &mut pre)?;
                 let mark = self.scope.len();
-                let body = self.block(b, None, bind)?;
+                let body = self.block(b, None, names)?;
                 self.scope.truncate(mark);
                 if pre.is_empty() {
                     out.push(S::While(c, vec![S::Expr(body)]));
@@ -966,7 +1581,8 @@ impl Fx<'_> {
             Do::Must(e, say) => {
                 let c = self.expr(e, Some(&Type::Bool))?;
                 let c = self.fit(c, &Type::Bool, e.pos)?;
-                let mut show = Vec::new();
+                let (mut c, mut show) = (c, Vec::new());
+                self.sides(&mut c, &mut show, out);
                 self.shown(&c, &mut show);
                 for (n, b) in self.scope.iter().rev() {
                     if let Bind::Local(i, _) = b {
@@ -986,17 +1602,23 @@ impl Fx<'_> {
         }
         Ok(false)
     }
+    /// In a check, a side that calls something is computed before it is compared, so that its value can be told
+    fn sides(&mut self, c: &mut E, show: &mut Vec<(String, E)>, out: &mut Vec<S>) {
+        // the text for people keeps the condition as it was written
+        if self.c.plain || self.ret != Type::Unit || !self.exits.is_empty() { return; }
+        let K::Bin(op, a, b, _) = &mut c.k else { return };
+        if matches!(op, Op::And | Op::Or) || !a.ty.flat() || !b.ty.flat() || a.ty == Type::Never || b.ty == Type::Never || pure(a) && pure(b) { return; }
+        for (n, e) in [("left", a), ("right", b)] {
+            if matches!(e.k, K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_)) { continue; }
+            let ty = e.ty.clone();
+            let i = self.local(n, ty.clone());
+            let v = std::mem::replace(&mut **e, E::local(&ty, i));
+            show.push((n.into(), E::local(&ty, i)));
+            out.push(S::Let(i, v));
+        }
+    }
     /// Both sides of a failed condition. Only those that give the same value when computed again
     fn shown(&self, c: &E, out: &mut Vec<(String, E)>) {
-        fn pure(e: &E) -> bool {
-            match &e.k {
-                K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) => true,
-                K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Len(a) | K::Unwrap(a, _) => pure(a),
-                K::At(a, b, _) | K::CompAt(a, b, _) | K::Bin(_, a, b, _) => pure(a) && pure(b),
-                K::Math(_, v) | K::Vec(v) => v.iter().all(pure),
-                _ => false,
-            }
-        }
         if let K::Bin(op, a, b, _) = &c.k {
             if matches!(op, Op::And | Op::Or) {
                 self.shown(a, out);
@@ -1014,6 +1636,7 @@ impl Fx<'_> {
         let mark = self.scope.len();
         let i = self.local("i", Type::Int);
         let at = E::local(&Type::Int, i);
+        let start = out.len();
         let (a, b);
         match &l.over {
             Over::Range(x, y, closed) => {
@@ -1038,8 +1661,8 @@ impl Fx<'_> {
                 let mut got = Vec::new();
                 for x in lists {
                     let e = self.expr(x, None)?;
-                    if !matches!(e.ty, Type::List(_)) {
-                        let mut w = Fail::new(x.pos, "K030", format!("{} cannot be looped over", self.say(&e.ty)), "for goes over a range or a list", "for i in 0..n or for x in xs");
+                    if e.ty.item().is_none() {
+                        let mut w = Fail::new(x.pos, "K030", format!("{} cannot be looped over", self.say(&e.ty)), "for goes over a range, a list or an array", "for i in 0..n or for x in xs");
                         if e.ty == Type::Int {
                             w.fix = "for i in 0..n".into();
                         }
@@ -1047,11 +1670,10 @@ impl Fx<'_> {
                     }
                     got.push(self.once(e, out));
                 }
-                let n = got.iter().map(|e| E::new(Type::Int, K::Len(Box::new(e.clone())))).reduce(|a, b| E::new(Type::Int, K::Math(Math::IntMin, vec![a, b]))).unwrap();
+                let n = got.iter().map(length).reduce(|a, b| E::new(Type::Int, if let (K::I(a), K::I(b)) = (&a.k, &b.k) { K::I(*a.min(b)) } else { K::Math(Math::IntMin, vec![a, b]) })).unwrap();
                 b = n;
                 let items: Vec<E> = got.iter().map(|e| {
-                    let Type::List(t) = &e.ty else { unreachable!() };
-                    E::new((**t).clone(), K::At(Box::new(e.clone()), Box::new(at.clone()), pos))
+                    E::new(e.ty.item().unwrap().clone(), K::At(Box::new(e.clone()), Box::new(at.clone()), pos))
                 }).collect();
                 if l.inout {
                     let Pat::Name(n) = &l.pat else {
@@ -1091,6 +1713,13 @@ impl Fx<'_> {
         }
         fill(self, body)?;
         self.scope.truncate(mark);
+        self.line(pos, out);
+        // the list it goes over is made on this line too. What a watched loop is given is looked at where it loops, so the list does
+        // not follow the line directly
+        if self.c.lines && out.len() > start + 1 {
+            let l = out.pop().unwrap();
+            out.splice(start..start, [l, S::Expr(E::unit())]);
+        }
         out.push(S::Range(i, a, b, std::mem::take(body)));
         Ok(())
     }
@@ -1099,21 +1728,22 @@ impl Fx<'_> {
         let mut body = Vec::new();
         let elem = match g {
             Gather::List => match want {
-                Some(Type::List(t)) => Some((**t).clone()),
+                Some(Type::List(t) | Type::Array(t, _)) => Some((**t).clone()),
                 _ => None,
             },
             Gather::Any | Gather::All | Gather::Count => Some(Type::Bool),
-            Gather::Min | Gather::Max => Some(want.filter(|t| matches!(t, Type::Int | Type::F64)).cloned().unwrap_or(Type::F32)),
+            Gather::Min | Gather::Max => Some(want.filter(|t| t.whole() || **t == Type::F64).cloned().unwrap_or(Type::F32)),
             Gather::Sum => want.cloned(),
             Gather::First => match want {
                 Some(Type::Opt(t)) => Some((**t).clone()),
                 _ => None,
             },
         };
+        let array = want.filter(|t| g == Gather::List && matches!(t, Type::Array(..))).cloned();
         let acc = self.local("acc", Type::Unit);
         self.looped(l, pos, &mut out, &mut body, |f, body| {
             // the body of this for gives a value
-            let v = f.block(&l.body, elem.as_ref(), None)?;
+            let v = f.block(&l.body, elem.as_ref(), Vec::new())?;
             let vpos = l.body.last.as_ref().map_or(pos, |e| e.pos);
             if matches!(v.ty, Type::Unit | Type::Never) {
                 return Err(Fail::new(pos, "K031", "the body of a gathering for gives no value", "it must give one value each time round. Use continue to skip", "end the body with a value and no `;`"));
@@ -1123,8 +1753,8 @@ impl Fx<'_> {
                 _ => v,
             };
             let num = match g {
-                Gather::Sum => matches!(v.ty, Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3),
-                Gather::Min | Gather::Max => matches!(v.ty, Type::Int | Type::F32 | Type::F64),
+                Gather::Sum => matches!(v.ty, Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3),
+                Gather::Min | Gather::Max => matches!(v.ty, Type::Int | Type::Small(_) | Type::F32 | Type::F64),
                 _ => true,
             };
             if !num {
@@ -1132,7 +1762,7 @@ impl Fx<'_> {
             }
             let vt = v.ty.clone();
             let ty = match g {
-                Gather::List => Type::List(Box::new(vt.clone())),
+                Gather::List => array.clone().unwrap_or(Type::List(Box::new(vt.clone()))),
                 Gather::Any | Gather::All => Type::Bool,
                 Gather::Count => Type::Int,
                 Gather::First => Type::Opt(Box::new(vt.clone())),
@@ -1141,8 +1771,12 @@ impl Fx<'_> {
             f.locals[acc].ty = ty.clone();
             let a = E::local(&ty, acc);
             let set = |v: E| S::Set(a.clone(), v);
-            let int = vt == Type::Int;
+            let int = vt.whole();
             match g {
+                Gather::List if array.is_some() => {
+                    let to = E::new(vt, K::At(Box::new(a.clone()), Box::new(E::new(Type::Int, K::I(0))), pos));
+                    body.push(S::Set(to, f.own(v)));
+                }
                 Gather::List => body.push(S::Expr(E::new(Type::Unit, K::Push(Box::new(a.clone()), Box::new(f.own(v)))))),
                 Gather::Any | Gather::All => {
                     let hit = if g == Gather::Any { v } else { E::new(Type::Bool, K::Not(Box::new(v))) };
@@ -1171,19 +1805,35 @@ impl Fx<'_> {
             }
             Ok(())
         })?;
+        if let Some(t) = &array {
+            return self.arrayed(t, acc, out, l.par, pos);
+        }
+        let Some(S::Range(i, _, _, b)) = out.last() else { unreachable!() };
+        if self.c.lines && !l.par && g == Gather::List && self.outer(b, acc).is_none() {
+            self.could.push(*i);
+        }
+        if l.par {
+            if let (Gather::List, Some(n)) = (g, self.outer(b, acc)) {
+                return Err(Fail::new(pos, "K040", format!("`for par` {n}"), "the items are computed at the same time, so one must not depend on what another did", "give back what the item adds, and put it together after the loop"));
+            }
+            if g != Gather::List {
+                return Err(Fail::new(pos, "K040", "`for par` only makes lists", "adding up at the same time would depend on the order", "make a list with [for par ..], then gather it with a plain for"));
+            }
+            self.pars.push((*i, acc));
+        }
         let ty = self.locals[acc].ty.clone();
         let start = match (g, &ty) {
             (Gather::List, _) => K::List(Vec::new()),
             (Gather::Any, _) => K::B(false),
             (Gather::All, _) => K::B(true),
             (Gather::First, _) => K::None,
-            (Gather::Min, Type::Int) => K::I(i64::MAX),
-            (Gather::Max, Type::Int) => K::I(i64::MIN),
+            (Gather::Min, t) if t.whole() => K::I(t.ends().1),
+            (Gather::Max, t) if t.whole() => K::I(t.ends().0),
             (Gather::Min, Type::F64) => K::D(f64::MAX),
             (Gather::Max, Type::F64) => K::D(f64::MIN),
             (Gather::Min, _) => K::F(f32::MAX),
             (Gather::Max, _) => K::F(f32::MIN),
-            (_, Type::Int) => K::I(0),
+            (_, t) if t.whole() => K::I(0),
             (_, Type::F32) => K::F(0.0),
             (_, Type::F64) => K::D(0.0),
             (_, t) => K::Vec(vec![E::new(Type::F32, K::F(0.0)); t.parts()]),
@@ -1191,6 +1841,58 @@ impl Fx<'_> {
         let mut all = vec![S::Let(acc, E::new(ty.clone(), start))];
         all.extend(out);
         Ok(E::new(ty.clone(), K::Block(None, all, Some(Box::new(E::local(&ty, acc))))))
+    }
+    /// `[for i in 0..n { .. }]` where an array is wanted: the item of every round has its place, so the rounds must be as many as the items
+    fn arrayed(&mut self, t: &Type, acc: Id, mut out: Vec<S>, par: bool, pos: Pos) -> R<E> {
+        let Type::Array(item, n) = t else { unreachable!() };
+        let no = |what: &str, why: &str, fix: String| Err(Fail::new(pos, "K047", format!("{what} {}", self.say(t)), why, fix));
+        let Some(S::Range(i, E { k: K::I(from), .. }, E { k: K::I(to), .. }, body)) = out.last_mut() else {
+            return no("the number of rounds is not known here, so this cannot make", "the length is a part of the type", format!("loop over 0..{n} or over an array"));
+        };
+        if to.wrapping_sub(*from) != *n as i64 {
+            return no(&format!("{} rounds cannot make", (*to - *from).max(0)), "the length is a part of the type", format!("loop over 0..{n}"));
+        }
+        let all = E::new(Type::Unit, K::Block(None, std::mem::take(body), None));
+        if par || stops(&all, false) || stops(&all, true) || item.outside(&self.c.shapes, 0) {
+            return no("this loop cannot make", "every round must give its item: no `continue`, `break`, `for par` or outside things", "make a list and copy it, or give a value for the skipped rounds".into());
+        }
+        let K::Block(_, mut v, _) = all.k else { unreachable!() };
+        let Some(S::Set(E { k: K::At(_, at, _), .. }, _)) = v.last_mut() else { unreachable!("the last line sets the item") };
+        let count = E::local(&Type::Int, *i);
+        **at = if *from == 0 { count } else { E::new(Type::Int, K::Bin(Op::Sub, Box::new(count), Box::new(E::new(Type::Int, K::I(*from))), pos)) };
+        *body = v;
+        let mut lines = vec![S::Let(acc, zero(t, &self.c.shapes))];
+        lines.extend(out);
+        Ok(E::new(t.clone(), K::Block(None, lines, Some(Box::new(E::local(t, acc))))))
+    }
+    /// What the body of a `for par` does to something made before it (the list `acc` is its own)
+    fn outer(&self, body: &[S], acc: Id) -> Option<String> {
+        let mut bad = None;
+        let (mut left, mut inside) = (Vec::new(), Vec::new());
+        let changes = |e: &E, bad: &mut Option<String>| if let Some(i) = e.root().filter(|i| *i < acc) {
+            *bad = Some(format!("changes `{}`", self.locals[i].name));
+        };
+        let body = E::new(Type::Unit, K::Block(None, body.to_vec(), None));
+        walk(&body, &mut |s| match s {
+            S::Set(a, _) => changes(a, &mut bad),
+            S::Let(i, e) if self.locals[*i].alias == Some(true) => changes(e, &mut bad),
+            S::Return(_) => bad = Some("returns from the middle".into()),
+            S::Leave(l, _) => left.push(*l),
+            _ => {}
+        });
+        each(&body, &mut |e| match &e.k {
+            K::Mut(a) | K::Push(a, _) | K::Append(a, _) | K::Truncate(a, _) | K::Reverse(a) | K::SortBy(a, _) | K::Rand(a) => changes(a, &mut bad),
+            K::Block(Some(l), ..) => inside.push(*l),
+            _ => {}
+        });
+        // a `return` in a value written in place of its call leaves by a label
+        if left.iter().any(|l| !inside.contains(l)) {
+            bad = Some("returns from the middle".into());
+        }
+        if stops(&body, false) {
+            bad = Some("stops at one item".into());
+        }
+        bad
     }
     /// Inlines the body at the call
     fn inline(&mut self, l: &Rc<Lambda>, name: &str, args: &[Expr], pos: Pos) -> R<E> {
@@ -1202,6 +1904,13 @@ impl Fx<'_> {
         }
         let mut out = Vec::new();
         let mut inner = l.scope.clone();
+        // what this call may change. Another argument that reads the same thing is a copy from before the change
+        let mut lent = Vec::new();
+        // places to change are taken last, after everything that is only read
+        let mut late = Vec::new();
+        for a in args.iter().filter(|a| matches!(a.kind, Kind::Mut(_))) {
+            lent.extend(self.lend(a, None)?.root());
+        }
         for (p, a) in l.params.iter().zip(args) {
             let t = if l.typed && p.ty != Ty::Name("any".into()) { Some(self.c.ty(&p.ty, pos)?) } else { None };
             // a |x| expression can change an argument if the caller writes &mut
@@ -1214,7 +1923,7 @@ impl Fx<'_> {
                 let id = self.local(&p.name, e.ty.clone());
                 self.locals[id].alias = Some(true);
                 self.locals[id].addressed = true;
-                out.push(S::Let(id, e));
+                late.push(S::Let(id, e));
                 inner.push((p.name.clone(), Bind::Local(id, true)));
                 continue;
             }
@@ -1240,12 +1949,16 @@ impl Fx<'_> {
             }
             let id = self.local(&p.name, e.ty.clone());
             // outer values do not change while the body runs, so they are referred to directly
-            if e.place() && !e.ty.flat() {
+            let e = if e.place() && !e.ty.flat() && !e.root().is_some_and(|r| lent.contains(&r)) {
                 self.locals[id].alias = Some(false);
-            }
+                e
+            } else {
+                self.own(e)
+            };
             out.push(S::Let(id, e));
             inner.push((p.name.clone(), Bind::Local(id, false)));
         }
+        out.append(&mut late);
         let outer = std::mem::replace(&mut self.scope, inner);
         let label = self.labels;
         self.labels += 1;
@@ -1273,6 +1986,31 @@ impl Fx<'_> {
             return Ok(E::new(ty, K::Block(used.then_some(label), out, None)));
         }
         Ok(E::new(ty, K::Block(used.then_some(label), out, Some(Box::new(v)))))
+    }
+    /// `e` is a call written out. If all types in it are simple, a call of the value made for these types
+    fn made(&mut self, l: &Rc<Lambda>, f: &str, args: &[Expr], pos: Pos, e: E) -> R<E> {
+        let simple = |t: &Type| t.whole() || matches!(t, Type::Bool | Type::F32 | Type::F64 | Type::V2 | Type::V3);
+        if !simple(&e.ty) || l.params.iter().any(|p| p.inout) || args.iter().any(|a| matches!(a.kind, Kind::Lambda(..) | Kind::Mut(_)) || matches!(&a.kind, Kind::Name(n) if matches!(self.find(n), Some(Bind::Lambda(_))))) {
+            return Ok(e);
+        }
+        let mut v = Vec::new();
+        for (p, a) in l.params.iter().zip(args) {
+            let t = if p.ty != Ty::Name("any".into()) { Some(self.c.ty(&p.ty, pos)?) } else { None };
+            let x = self.expr(a, t.as_ref())?;
+            v.push(if let Some(t) = &t { self.fit(x, t, a.pos)? } else { x });
+        }
+        if !v.iter().all(|x| simple(&x.ty)) {
+            return Ok(e);
+        }
+        let types: Vec<Type> = v.iter().map(|x| x.ty.clone()).collect();
+        let mut made = self.c.made.borrow_mut();
+        let k = made.iter().position(|m| m.of == f && m.params == types && m.ret == e.ty).unwrap_or_else(|| {
+            let mut name = format!("{f}.:{}", self.say(&types[0]));
+            while made.iter().any(|m| m.name == name) { name.push('x'); }
+            made.push(Made { of: f.into(), name, lambda: l.clone(), params: types, ret: e.ty.clone() });
+            made.len() - 1
+        });
+        Ok(E::new(e.ty, K::Call(self.c.sigs.len() + k, v)))
     }
     /// The place to pass as `&mut x`
     fn lend(&mut self, a: &Expr, t: Option<&Type>) -> R<E> {
@@ -1314,7 +2052,8 @@ impl Fx<'_> {
         }
         if let Some(k) = self.c.index.get(f).copied() {
             if let Some(l) = self.c.sigs[k].inline.clone() {
-                return self.inline(&l, f, args, pos);
+                let e = self.inline(&l, f, args, pos)?;
+                return if self.c.plain { self.made(&l, f, args, pos, e) } else { Ok(e) };
             }
             return self.invoke(k, f, args, pos);
         }
@@ -1341,6 +2080,31 @@ impl Fx<'_> {
         }
         Ok(E::new(ret, K::Call(k, v)))
     }
+    /// `read_toml(text)`, `write_json(x)` and the like
+    fn data(&mut self, d: Data, f: &str, a: &Expr, pos: Pos, want: Option<&Type>) -> R<E> {
+        let shapes = &self.c.shapes;
+        let (x, held, ret) = if d.reads() {
+            let Some(t @ Type::Shape(i)) = want.filter(|t| matches!(t, Type::Shape(i) if shapes[*i].tried())) else {
+                return Err(Fail::new(pos, "K032", format!("{f} does not know what to read"), "the type wanted here says what the text holds, and reading may fail", format!("let x: T! = {f}(text); or, in a value that gives `T!`, let x: T = {f}(text)?;")));
+            };
+            let x = self.expr(a, Some(&Type::Str))?;
+            (self.fit(x, &Type::Str, a.pos)?, shapes[*i].fields[1].1.clone(), t.clone())
+        } else {
+            let x = self.expr(a, None)?;
+            let t = x.ty.clone();
+            let ret = if d == Data::WriteToml { Type::Shape(self.c.shape_ix["str!"]) } else { Type::Str };
+            (x, t, ret)
+        };
+        let shapes = &self.c.shapes;
+        if let Err((what, why, fix)) = crate::serial::can(&held, shapes) {
+            return Err(Fail::new(a.pos, "K051", what, why, fix));
+        }
+        let mut v = vec![x];
+        for (i, k) in crate::serial::given(&held, shapes) {
+            v.push(self.name(&format!("{}.{}", shapes[i].name, shapes[i].fields[k].0), pos, None)?);
+        }
+        Ok(E::new(ret, K::Data(d, v)))
+    }
     fn builtin(&mut self, f: &str, args: &[Expr], pos: Pos, want: Option<&Type>) -> R<E> {
         let one = |k: Math| Some((k, 1));
         let math = match f {
@@ -1351,6 +2115,10 @@ impl Fx<'_> {
             "acos" => one(Math::Acos),
             "atan" => one(Math::Atan),
             "exp" => one(Math::Exp),
+            "exp2" => one(Math::Exp2),
+            "ln_1p" => one(Math::Ln1p),
+            "log2" => one(Math::Log2),
+            "exp_m1" => one(Math::ExpM1),
             "ln" => one(Math::Ln),
             "sqrt" => one(Math::Sqrt),
             "floor" => one(Math::Floor),
@@ -1385,7 +2153,19 @@ impl Fx<'_> {
             return Ok(E::new(t, K::Math(m, v)));
         }
         let int = |k| E::new(Type::Int, k);
+        if let Some(d) = Data::named(f) {
+            count(1)?;
+            return self.data(d, f, &args[0], pos, want);
+        }
         Ok(match f {
+            "Ok" | "Err" => {
+                count(1)?;
+                let Some(Type::Shape(i)) = want.filter(|t| matches!(t, Type::Shape(i) if self.c.shapes[*i].tried())) else {
+                    return Err(Fail::new(pos, "K032", format!("the type of this {f}(..) is unknown"), "nothing before it says that `T!` is wanted here", "write the type: let x: T! = Ok(..); or `-> T!` for the value it leaves"));
+                };
+                let name = self.c.shapes[*i].name.clone();
+                return self.pick(&name, f, &Fill::Tuple(args.to_vec()), pos);
+            }
             "f32" => {
                 count(1)?;
                 let a = self.expr(&args[0], None)?;
@@ -1400,6 +2180,18 @@ impl Fx<'_> {
                 count(1)?;
                 let a = self.expr(&args[0], None)?;
                 return self.convert(a, &Type::Int, pos);
+            }
+            "u8" | "u16" | "u32" | "i32" => {
+                count(1)?;
+                let a = self.expr(&args[0], None)?;
+                return self.convert(a, &Type::Small(Small::named(f).unwrap()), pos);
+            }
+            "from_bits" => {
+                count(1)?;
+                let t = Type::Small(Small::U32);
+                let a = self.expr(&args[0], Some(&t))?;
+                let a = self.fit(a, &t, args[0].pos)?;
+                E::new(Type::F32, K::Math(Math::FromBits, vec![a]))
             }
             "is_finite" => {
                 count(1)?;
@@ -1424,12 +2216,27 @@ impl Fx<'_> {
                     _ => (Math::ReverseBits, 1),
                 };
                 count(n)?;
-                let mut v = Vec::new();
-                for a in args {
-                    let e = self.expr(a, Some(&Type::Int))?;
-                    v.push(self.fit(e, &Type::Int, a.pos)?);
+                // the type of the first one that is not just a number. How far to shift can have any whole type
+                let shift = matches!(m, Math::Shl | Math::Shr);
+                let mut t = want.filter(|t| t.whole() && m != Math::TrailingZeros).cloned();
+                let first = args[..if shift { 1 } else { n }].iter().position(|a| !literal(a));
+                let mut known = None;
+                if let Some(i) = first {
+                    let e = self.expr(&args[i], t.as_ref().or(Some(&Type::Int)))?;
+                    t = Some(e.ty.clone());
+                    known = Some(e);
                 }
-                int(K::Math(m, v))
+                let t = t.unwrap_or(Type::Int);
+                if !t.whole() {
+                    return self.wrong(args[0].pos, &t, &Type::Int);
+                }
+                let mut v = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let t = if shift && i == 1 { &Type::Int } else { &t };
+                    let e = if first == Some(i) { known.take().unwrap() } else { self.expr(a, Some(t))? };
+                    v.push(if shift && i == 1 && e.ty.whole() { e } else { self.fit(e, t, a.pos)? });
+                }
+                E::new(if m == Math::TrailingZeros { Type::Int } else { t }, K::Math(m, v))
             }
             "bits" => {
                 count(1)?;
@@ -1448,8 +2255,8 @@ impl Fx<'_> {
             "abs" => {
                 count(1)?;
                 let a = self.expr(&args[0], None)?;
-                let m = if a.ty == Type::Int { Math::IntAbs } else { Math::Abs };
-                if !matches!(a.ty, Type::Int | Type::F32 | Type::F64) {
+                let m = if a.ty.whole() { Math::IntAbs } else { Math::Abs };
+                if !matches!(a.ty, Type::Int | Type::Small(Small::I32) | Type::F32 | Type::F64) {
                     return self.wrong(args[0].pos, &a.ty, &Type::F32);
                 }
                 E::new(a.ty.clone(), K::Math(m, vec![a]))
@@ -1459,13 +2266,13 @@ impl Fx<'_> {
                     return Err(Fail::new(pos, "K036", format!("`{f}` is given 1 argument"), "it picks between two values, or gathers with for", format!("{f}(for x in xs {{ x }})")));
                 }
                 count(2)?;
-                let lit = matches!(args[0].kind, Kind::Int(_));
+                let lit = matches!(args[0].kind, Kind::Int(_)) && !literal(&args[1]);
                 let (mut a, mut b);
                 if lit {
                     b = self.expr(&args[1], None)?;
                     a = self.expr(&args[0], Some(&b.ty.clone()))?;
                 } else {
-                    a = self.expr(&args[0], want.filter(|t| **t == Type::F32))?;
+                    a = self.expr(&args[0], want.filter(|t| matches!(t, Type::F32 | Type::Small(_)) && (**t == Type::F32 || literal(&args[0]))))?;
                     b = self.expr(&args[1], Some(&a.ty.clone()))?;
                 }
                 if matches!(a.ty, Type::F32 | Type::F64) {
@@ -1474,7 +2281,7 @@ impl Fx<'_> {
                     let t = b.ty.clone();
                     a = self.fit(a, &t, args[0].pos)?;
                 }
-                let i = a.ty == Type::Int;
+                let i = a.ty.whole();
                 if !i && a.ty != Type::F32 && (a.ty != Type::F64 || f == "rem_euclid") {
                     return self.wrong(args[0].pos, &a.ty, &Type::F32);
                 }
@@ -1494,10 +2301,10 @@ impl Fx<'_> {
                 if matches!(a.ty, Type::V2 | Type::V3) {
                     return Err(Fail::new(pos, "K030", "len is the number of items in a list", "the length of a vector has another name", "use length(v)"));
                 }
-                if !matches!(a.ty, Type::List(_)) {
+                if a.ty.item().is_none() {
                     return self.wrong(args[0].pos, &a.ty, &Type::List(Box::new(Type::F32)));
                 }
-                int(K::Len(Box::new(a)))
+                length(&a)
             }
             "is_empty" => {
                 count(1)?;
@@ -1510,11 +2317,14 @@ impl Fx<'_> {
             "last" => {
                 count(1)?;
                 let a = self.expr(&args[0], None)?;
-                let Type::List(t) = a.ty.clone() else { return self.wrong(args[0].pos, &a.ty, &Type::List(Box::new(Type::F32))) };
+                let Some(t) = a.ty.item().cloned() else { return self.wrong(args[0].pos, &a.ty, &Type::List(Box::new(Type::F32))) };
                 let mut pre = Vec::new();
                 let a = self.once(a, &mut pre);
+                if let Type::Array(_, n) = a.ty {
+                    return Ok(wrap(pre, E::new(t, K::At(Box::new(a), Box::new(int(K::I(n as i64 - 1))), pos))));
+                }
                 let n = int(K::Bin(Op::Sub, Box::new(int(K::Len(Box::new(a.clone())))), Box::new(int(K::I(1))), pos));
-                wrap(pre, E::new(*t, K::At(Box::new(a), Box::new(n), pos)))
+                wrap(pre, E::new(t, K::At(Box::new(a), Box::new(n), pos)))
             }
             "push" => {
                 count(2)?;
@@ -1544,25 +2354,25 @@ impl Fx<'_> {
                 let a = self.lend(&args[0], None)?;
                 E::new(Type::Unit, K::Reverse(Box::new(a)))
             }
-            // sort_by(&mut xs, |x| number): smallest first. For largest first, use -number
+            // sort_by(&mut xs, |x| key): smallest first. For largest first, use -number
             "sort_by" | "sort" => {
                 let a = self.lend(&args[0], None)?;
                 let Type::List(t) = a.ty.clone() else { return self.wrong(args[0].pos, &a.ty, &Type::List(Box::new(Type::F32))) };
                 let keys = if f == "sort" {
                     count(1)?;
-                    if *t != Type::F32 {
-                        return Err(Fail::new(pos, "K030", format!("no number is known to sort {} by", self.say(&t)), "sort only takes lists of f32", "sort_by(&mut xs, |x| number)"));
+                    if !ordered(&t) {
+                        return Err(Fail::new(pos, "K030", format!("no order is known for {}", self.say(&t)), "sort takes lists of numbers, strings and tuples of them", "sort_by(&mut xs, |x| number)"));
                     }
                     E::new(a.ty.clone(), K::Copy(Box::new(a.clone())))
                 } else {
                     count(2)?;
                     let Kind::Lambda(p, body) = &args[1].kind else {
-                        return Err(Fail::new(args[1].pos, "K030", "the second argument of sort_by is |x| number", "it says which number to order by", "sort_by(&mut xs, |x| x.at)"));
+                        return Err(Fail::new(args[1].pos, "K030", "the second argument of sort_by is |x| key", "it says which number, string or tuple of them to order by", "sort_by(&mut xs, |x| x.at)"));
                     };
-                    let l = Loop { pat: Pat::Name(p.first().cloned().unwrap_or_default()), inout: false, over: Over::List(if let Kind::Mut(x) = &args[0].kind { (**x).clone() } else { args[0].clone() }), body: Block { stmts: Vec::new(), last: Some(body.clone()) } };
+                    let l = Loop { par: false, pat: Pat::Name(p.first().cloned().unwrap_or_default()), inout: false, over: Over::List(if let Kind::Mut(x) = &args[0].kind { (**x).clone() } else { args[0].clone() }), body: Block { stmts: Vec::new(), last: Some(body.clone()) } };
                     let k = self.gather(Gather::List, &l, pos, None)?;
                     let Type::List(t) = &k.ty else { unreachable!() };
-                    if !matches!(**t, Type::Int | Type::F32 | Type::F64) {
+                    if !ordered(t) {
                         return self.wrong(body.pos, t, &Type::F32);
                     }
                     k
@@ -1616,8 +2426,18 @@ impl Fx<'_> {
     }
 }
 
+/// What a list can be sorted by. A tuple is ordered by its first part, then by the next
+fn ordered(t: &Type) -> bool {
+    match t {
+        Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::Str | Type::Bool => true,
+        Type::Tuple(v) => v.iter().all(ordered),
+        _ => false,
+    }
+}
+
 const BUILTIN: &[&str] = &[
-    "sin", "cos", "tan", "asin", "acos", "atan", "exp", "ln", "sqrt", "floor", "ceil", "round", "trunc", "signum", "fract", "atan2", "powf", "powi", "hypot", "f32", "int", "is_finite", "abs", "min", "max", "rem_euclid", "f64", "bit_and", "bit_or", "bit_xor", "shl", "shr", "trailing_zeros", "reverse_bits",
+    "read_json", "read_toml", "write_json", "write_json_pretty", "write_toml", "Ok", "Err",
+    "sin", "cos", "tan", "asin", "acos", "atan", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log2", "sqrt", "floor", "ceil", "round", "trunc", "signum", "fract", "atan2", "powf", "powi", "hypot", "f32", "int", "is_finite", "abs", "min", "max", "rem_euclid", "f64", "u8", "u16", "u32", "i32", "from_bits", "bit_and", "bit_or", "bit_xor", "shl", "shr", "trailing_zeros", "reverse_bits",
     "len", "is_empty", "last", "push", "append", "truncate", "reverse", "sort_by", "sort", "is_some", "is_none", "unwrap", "rng", "rand", "any", "all", "sum", "count", "first",
 ];
 
@@ -1632,6 +2452,39 @@ fn wrap(pre: Vec<S>, e: E) -> E {
         return E::new(ty, K::Block(None, pre, None));
     }
     E::new(ty, K::Block(None, pre, Some(Box::new(e))))
+}
+
+/// How many items a list or an array has
+fn length(e: &E) -> E {
+    E::new(Type::Int, if let Type::Array(_, n) = e.ty { K::I(n as i64) } else { K::Len(Box::new(e.clone())) })
+}
+
+/// Whether all of these hold, looked at in order
+fn all_of(v: Vec<E>, pos: Pos) -> E {
+    v.into_iter().reduce(|a, b| E::new(Type::Bool, K::Bin(Op::And, Box::new(a), Box::new(b), pos))).unwrap_or(E::new(Type::Bool, K::B(true)))
+}
+
+/// What a field of an alternative that is not chosen holds. It is the same everywhere, so two choices are equal when their alternatives are
+fn zero(t: &Type, shapes: &[Shape]) -> E {
+    let all = |v: Vec<&Type>| v.into_iter().map(|t| zero(t, shapes)).collect::<Vec<_>>();
+    E::new(t.clone(), match t {
+        Type::Unit | Type::Never => return E::unit(),
+        Type::Bool => K::B(false),
+        Type::Int | Type::Small(_) => K::I(0),
+        Type::F32 => K::F(0.0),
+        Type::F64 => K::D(0.0),
+        Type::V2 | Type::V3 => K::Vec(vec![E::new(Type::F32, K::F(0.0)); t.parts()]),
+        Type::Str => K::S(String::new()),
+        Type::List(_) => K::List(Vec::new()),
+        Type::Opt(_) => K::None,
+        Type::Array(t, n) => K::Fill(Box::new(zero(t, shapes)), Box::new(E::new(Type::Int, K::I(*n as i64)))),
+        Type::Tuple(v) => K::Tuple(all(v.iter().collect())),
+        Type::Shape(i) => {
+            let v = all(shapes[*i].fields.iter().map(|f| &f.1).collect());
+            let how = vec![From::Given; v.len()];
+            K::Shape(v, how)
+        }
+    })
 }
 
 fn strip(e: E) -> E {
@@ -1649,13 +2502,13 @@ fn leaves(e: &E, l: usize) -> bool {
 }
 
 /// Every line in an expression
-pub fn walk(e: &E, f: &mut impl FnMut(&S)) {
+pub fn walk<'a>(e: &'a E, f: &mut impl FnMut(&'a S)) {
     each(e, &mut |x| {
         if let K::Block(_, v, _) = &x.k {
             v.iter().for_each(|s| stmts(s, f));
         }
     });
-    fn stmts(s: &S, f: &mut impl FnMut(&S)) {
+    fn stmts<'a>(s: &'a S, f: &mut impl FnMut(&'a S)) {
         f(s);
         match s {
             S::Range(_, _, _, b) | S::While(_, b) => b.iter().for_each(|s| stmts(s, f)),
@@ -1664,9 +2517,46 @@ pub fn walk(e: &E, f: &mut impl FnMut(&S)) {
     }
 }
 
+/// Whether an expression changes a value made outside it
+fn changes(e: &E) -> bool {
+    let (mut made, mut changed) = (HashSet::new(), Vec::new());
+    walk(e, &mut |s| match s {
+        S::Let(id, _) | S::Range(id, ..) => {
+            made.insert(*id);
+        }
+        S::Set(a, _) => changed.push(a.root()),
+        _ => {}
+    });
+    each(e, &mut |x| {
+        if let K::Mut(a) | K::Push(a, _) | K::Append(a, _) | K::Truncate(a, _) | K::Reverse(a) | K::SortBy(a, _) | K::Rand(a) = &x.k {
+            let a = if let K::Mut(a) = &a.k { a } else { a };
+            changed.push(a.root());
+        }
+    });
+    changed.iter().any(|id| id.is_none_or(|id| !made.contains(&id)))
+}
+
+/// Whether there is a `break` (or `continue`, if `next`) that belongs to the loop around this
+fn stops(e: &E, next: bool) -> bool {
+    let stops = |e: &E| stops(e, next);
+    let K::Block(_, v, l) = &e.k else {
+        let mut any = false;
+        crate::key::parts(e, &mut |x| any |= stops(x));
+        return any;
+    };
+    l.iter().any(|e| stops(e)) || v.iter().any(|s| match s {
+        S::Break => !next,
+        S::Continue => next,
+        S::Let(_, e) | S::Expr(e) | S::Must(e, ..) => stops(e),
+        S::Set(a, b) | S::Range(_, a, b, _) => stops(a) || stops(b),
+        S::Return(e) | S::Leave(_, e) => e.iter().any(stops),
+        S::While(..) | S::Line(_) => false,
+    })
+}
+
 /// Every expression in an expression, including those inside lines
-pub fn each(e: &E, f: &mut impl FnMut(&E)) {
-    fn st(s: &S, f: &mut impl FnMut(&E)) {
+pub fn each<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
+    fn st<'a>(s: &'a S, f: &mut impl FnMut(&'a E)) {
         match s {
             S::Let(_, e) | S::Expr(e) => each(e, f),
             S::Set(a, b) => {
@@ -1687,7 +2577,7 @@ pub fn each(e: &E, f: &mut impl FnMut(&E)) {
                 each(e, f);
                 v.iter().for_each(|x| each(&x.1, f));
             }
-            S::Break | S::Continue => {}
+            S::Break | S::Continue | S::Line(_) => {}
         }
     }
     f(e);
@@ -1702,7 +2592,7 @@ pub fn each(e: &E, f: &mut impl FnMut(&E)) {
             each(a, f);
             i.iter().chain(j).for_each(|e| each(e, f));
         }
-        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) => v.iter().for_each(|e| each(e, f)),
+        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) | K::Data(_, v) => v.iter().for_each(|e| each(e, f)),
         K::If(a, b, c) => {
             each(a, f);
             each(b, f);

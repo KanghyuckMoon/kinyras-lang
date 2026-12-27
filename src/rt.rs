@@ -2,7 +2,8 @@
 use crate::tir::{Shape, Type};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// The head of a list: place, length, capacity.
 #[repr(C, packed(4))]
@@ -17,10 +18,11 @@ pub const LIST: usize = 24;
 pub fn size(t: &Type, shapes: &[Shape]) -> usize {
     match t {
         Type::Unit | Type::Never => 0,
-        Type::Bool | Type::F32 => 4,
+        Type::Bool | Type::F32 | Type::Small(_) => 4,
         Type::Int | Type::Str | Type::V2 | Type::F64 => 8,
         Type::V3 => 12,
         Type::List(_) => LIST,
+        Type::Array(t, n) => n * size(t, shapes),
         Type::Opt(t) => 4 + size(t, shapes),
         Type::Tuple(v) => v.iter().map(|t| size(t, shapes)).sum(),
         Type::Shape(i) => shapes[*i].fields.iter().map(|f| size(&f.1, shapes)).sum(),
@@ -28,15 +30,22 @@ pub fn size(t: &Type, shapes: &[Shape]) -> usize {
 }
 
 /// Memory that is thrown away all at once when the thread ends.
-struct Arena {
+pub struct Arena {
     blocks: Vec<Vec<u64>>,
     at: *mut u8,
     left: usize,
     used: usize,
 }
+impl Arena {
+    pub const fn new() -> Arena {
+        Arena { blocks: Vec::new(), at: std::ptr::null_mut(), left: 0, used: 0 }
+    }
+}
 const BLOCK: usize = 1 << 20;
+/// The stack of a thread that runs machine code
+pub const STACK: usize = 64 << 20;
 thread_local! {
-    static ARENA: RefCell<Arena> = const { RefCell::new(Arena { blocks: Vec::new(), at: std::ptr::null_mut(), left: 0, used: 0 }) };
+    static ARENA: RefCell<Arena> = const { RefCell::new(Arena::new()) };
     static KEEP: Cell<bool> = const { Cell::new(false) };
     static OUT: RefCell<Option<std::sync::mpsc::Sender<Failure>>> = const { RefCell::new(None) };
     static MAKING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -58,13 +67,15 @@ pub extern "C" fn alloc(n: i64) -> *mut u8 {
     ARENA.with_borrow_mut(|a| {
         a.used += n;
         if n > a.left {
-            if n > BLOCK / 4 {
+            // small at first: many threads live only for a moment
+            let size = (a.blocks.last().map_or(0, Vec::len) * 16).clamp(4096, BLOCK);
+            if n > size / 4 {
                 a.blocks.push(vec![0u64; n / 8]);
                 return a.blocks.last_mut().unwrap().as_mut_ptr().cast();
             }
-            a.blocks.push(vec![0u64; BLOCK / 8]);
+            a.blocks.push(vec![0u64; size / 8]);
             a.at = a.blocks.last_mut().unwrap().as_mut_ptr().cast();
-            a.left = BLOCK;
+            a.left = size;
         }
         let p = a.at;
         a.at = unsafe { a.at.add(n) };
@@ -93,7 +104,35 @@ pub fn release(m: (usize, *mut u8, usize)) {
 }
 /// Throws away all memory of this thread. Values made by it must not be read any more.
 pub fn arena_clear() {
-    ARENA.with_borrow_mut(|a| *a = Arena { blocks: Vec::new(), at: std::ptr::null_mut(), left: 0, used: 0 });
+    ARENA.with_borrow_mut(|a| *a = Arena::new());
+}
+/// Memory that other threads used for this one
+pub fn arena_add(n: usize) {
+    ARENA.with_borrow_mut(|a| a.used += n);
+}
+/// Takes memory from `other` while this runs
+pub fn in_arena<X>(other: &mut Arena, f: impl FnOnce() -> X) -> X {
+    ARENA.with_borrow_mut(|a| std::mem::swap(a, other));
+    let x = f();
+    ARENA.with_borrow_mut(|a| std::mem::swap(a, other));
+    x
+}
+/// Memory taken inside this is given back at its end, also inside `keeping`
+pub fn giving_back<X>(f: impl FnOnce() -> X) -> X {
+    let old = KEEP.replace(false);
+    if mark().1.is_null() {
+        // so that the first block is kept
+        alloc(8);
+    }
+    let m = mark();
+    let x = f();
+    release(m);
+    KEEP.set(old);
+    x
+}
+/// How many values this thread is making now: values without parameters, and steps
+pub fn making() -> [usize; 2] {
+    [MAKING.with_borrow(Vec::len), crate::memo::making()]
 }
 
 pub extern "C" fn grow(l: *mut List, stride: i64, need: i64) {
@@ -122,7 +161,39 @@ pub extern "C" fn reverse(l: *const List, stride: i64) {
         }
     }
 }
-/// Smallest key first. Ties keep their order. `kind` is the type of the key: 0 int, 1 f32, 2 f64
+/// The order of two strings
+fn words(a: i64, b: i64) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let g = WORDS.get_or_init(Mutex::default).lock().unwrap();
+    g.1[a as usize].cmp(&g.1[b as usize])
+}
+/// -1, 0 or 1
+pub extern "C" fn word_order(a: i64, b: i64) -> i64 {
+    words(a, b) as i64
+}
+/// The order of two keys, as exported Rust has it
+unsafe fn order(t: &Type, a: *const u8, b: *const u8) -> std::cmp::Ordering {
+    unsafe {
+        fn at<T>(p: *const u8) -> T { unsafe { p.cast::<T>().read_unaligned() } }
+        match t {
+            Type::Str => words(at(a), at(b)),
+            Type::Int => at::<i64>(a).cmp(&at(b)),
+            Type::Small(crate::tir::Small::I32) => at::<i32>(a).cmp(&at(b)),
+            Type::Small(_) => at::<u32>(a).cmp(&at(b)),
+            Type::Bool => a.read().cmp(&b.read()),
+            Type::F32 => at::<f32>(a).total_cmp(&at(b)),
+            Type::F64 => at::<f64>(a).total_cmp(&at(b)),
+            Type::Tuple(v) => {
+                let mut o = 0;
+                v.iter().map(|t| { let r = order(t, a.add(o), b.add(o)); o += size(t, &[]); r }).find(|r| r.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            _ => unreachable!("the compiler lets no other type be a key"),
+        }
+    }
+}
+/// Smallest key first. Ties keep their order. `kind` is the type of the key: 0 int, 1 f32, 2 f64, otherwise the place of a `Type`
 pub extern "C" fn sort_by(l: *const List, keys: *const List, stride: i64, kind: i64) {
     unsafe fn order<T: Copy>(k: List, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<usize> {
         let key: Vec<T> = (0..n).map(|i| unsafe { k.ptr.cast::<T>().add(i).read_unaligned() }).collect();
@@ -139,7 +210,14 @@ pub extern "C" fn sort_by(l: *const List, keys: *const List, stride: i64, kind: 
         let ix = match kind {
             0 => order::<i64>(k, n, i64::cmp),
             1 => order::<f32>(k, n, f32::total_cmp),
-            _ => order::<f64>(k, n, f64::total_cmp),
+            2 => order::<f64>(k, n, f64::total_cmp),
+            t => {
+                let t = &*(t as *const Type);
+                let w = size(t, &[]);
+                let mut ix: Vec<usize> = (0..n).collect();
+                ix.sort_by(|a, b| self::order(t, k.ptr.add(a * w), k.ptr.add(b * w)));
+                ix
+            }
         };
         let b = std::slice::from_raw_parts_mut(x.ptr, n * s);
         let old = b.to_vec();
@@ -167,13 +245,15 @@ pub struct World {
 /// An outside value: takes the places of the arguments and the place for the result. Gives a message on failure.
 pub type Outside = std::sync::Arc<dyn Fn(&World, &[*const u8], *mut u8) -> Result<(), String> + Send + Sync>;
 
-static WORLD: RwLock<Option<&'static World>> = RwLock::new(None);
+// read on every call outside, from every thread: a lock would make them wait for each other
+static WORLD: AtomicPtr<World> = AtomicPtr::new(std::ptr::null_mut());
 pub fn set_world(w: World) {
-    *WORLD.write().unwrap() = Some(Box::leak(Box::new(w)));
+    WORLD.store(Box::leak(Box::new(w)), Ordering::Release);
     *MADE.0.lock().unwrap() = HashMap::new();
 }
 pub fn world() -> &'static World {
-    WORLD.read().unwrap().expect("no program is loaded yet")
+    // a world is never freed
+    unsafe { WORLD.load(Ordering::Acquire).as_ref() }.expect("no program is loaded yet")
 }
 
 /// Copies anew, including the lists inside. `to` may already hold the same bytes.
@@ -216,6 +296,10 @@ pub unsafe fn deep(t: &Type, w: &World, from: *const u8, to: *mut u8) {
                     o += size(e, &w.shapes);
                 }
             }
+            Type::Array(e, n) if !e.plain(&w.shapes) => {
+                let s = size(e, &w.shapes);
+                (0..*n).for_each(|i| deep(e, w, from.add(i * s), to.add(i * s)));
+            }
             _ => std::ptr::copy(from, to, size(t, &w.shapes)),
         }
     }
@@ -226,7 +310,7 @@ pub extern "C" fn deep_copy(t: i64, from: *const u8, to: *mut u8) {
 }
 
 /// Whether two values are equal all the way down. Numbers are compared with `==`
-unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
+pub unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
     unsafe {
         let floats = |n: usize| (0..n).all(|k| a.cast::<f32>().add(k).read_unaligned() == b.cast::<f32>().add(k).read_unaligned());
         let row = |v: &mut dyn Iterator<Item = &Type>| {
@@ -243,6 +327,7 @@ unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
             Type::Unit | Type::Never => true,
             Type::Bool => a.read() == b.read(),
             Type::Int | Type::Str => a.cast::<i64>().read_unaligned() == b.cast::<i64>().read_unaligned(),
+            Type::Small(_) => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
             Type::F64 => a.cast::<f64>().read_unaligned() == b.cast::<f64>().read_unaligned(),
             Type::F32 | Type::V2 | Type::V3 => floats(t.parts()),
             Type::List(e) => {
@@ -250,6 +335,7 @@ unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
                 let s = size(e, &w.shapes);
                 x.len == y.len && (0..x.len as usize).all(|i| equal(e, w, x.ptr.add(i * s), y.ptr.add(i * s)))
             }
+            Type::Array(e, n) => row(&mut std::iter::repeat_n(&**e, *n)),
             Type::Opt(e) => a.read() == b.read() && (a.read() == 0 || equal(e, w, a.add(4), b.add(4))),
             Type::Tuple(v) => row(&mut v.iter()),
             Type::Shape(i) => row(&mut w.shapes[*i].fields.iter().map(|f| &f.1)),
@@ -266,14 +352,19 @@ pub fn listen(s: std::sync::mpsc::Sender<Failure>) {
 }
 /// There is no way back out of the middle of machine code, so this reports why and parks the thread.
 pub fn stop(f: Failure) -> ! {
-    crate::memo::failed(&f);
-    MAKING.with_borrow(|m| {
-        let mut g = MADE.0.lock().unwrap_or_else(|e| e.into_inner());
-        for k in m {
-            g.insert(*k, Made::Failed(f.clone()));
-        }
-        MADE.1.notify_all();
-    });
+    let mark = |from: [usize; 2], f: &Failure| {
+        crate::memo::failed(f, from[1]);
+        MAKING.with_borrow_mut(|m| {
+            let mut g = MADE.0.lock().unwrap_or_else(|e| e.into_inner());
+            for k in m.drain(from[0]..) {
+                g.insert(k, Made::Failed(f.clone()));
+            }
+            MADE.1.notify_all();
+        });
+    };
+    let f = crate::par::failed(f, mark);
+    mark([0, 0], &f);
+    crate::par::leave();
     OUT.with_borrow(|o| {
         if let Some(o) = o {
             let _ = o.send(f);
@@ -401,6 +492,10 @@ math64! {
     acos64(x) = x.acos();
     atan64(x) = x.atan();
     exp64(x) = x.exp();
+    exp2_64(x) = x.exp2();
+    ln_1p_64(x) = x.ln_1p();
+    log2_64(x) = x.log2();
+    exp_m1_64(x) = x.exp_m1();
     ln64(x) = x.ln();
     round64(x) = x.round();
     atan264(y, x) = y.atan2(x);
@@ -418,6 +513,10 @@ math! {
     acos(x) = x.acos();
     atan(x) = x.atan();
     exp(x) = x.exp();
+    exp2(x) = x.exp2();
+    ln_1p(x) = x.ln_1p();
+    log2(x) = x.log2();
+    exp_m1(x) = x.exp_m1();
     ln(x) = x.ln();
     round(x) = x.round();
     atan2(y, x) = y.atan2(x);

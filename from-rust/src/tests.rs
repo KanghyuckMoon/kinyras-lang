@@ -1,0 +1,97 @@
+use crate::{marks, program::Program, types::Types, world::World};
+use std::path::PathBuf;
+
+/// A crate of one file in a folder of its own
+fn world(name: &str, text: &str) -> World {
+    let d: PathBuf = std::env::temp_dir().join(format!("kin-from-rust-{}-{name}", std::process::id())).join("one");
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("Cargo.toml"), "[package]\nname = \"one\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(d.join("src/lib.rs"), text).unwrap();
+    let w = World::read(&[d.parent().unwrap().to_path_buf()]);
+    std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    w
+}
+fn text(w: &World, name: &str) -> Option<String> {
+    let p = Program::make(&Types::new(w), false);
+    p.kept.iter().find(|i| w.items[**i].name == name).map(|i| p.text(*i))
+}
+fn kinds(w: &World) -> Vec<(&'static str, usize)> {
+    marks::find(w).iter().map(|m| (m.kind, m.line)).collect()
+}
+
+#[test]
+fn a_sum_is_written_and_passes_the_checker() {
+    let w = world("sum", "pub fn total(v: &[f32], k: f32) -> f32 {\n    let mut s = 0.0;\n    for x in v { s += x * k; }\n    s\n}\n");
+    assert!(text(&w, "total").is_some());
+}
+#[test]
+fn a_shape_goes_with_what_uses_it() {
+    let w = world("shape", "pub struct Ball { pub at: [f32; 3], pub r: f32 }\npub fn wide(b: &Ball) -> f32 { b.r * 2.0 + b.at[0] }\n");
+    assert!(text(&w, "Ball").is_some() && text(&w, "wide").is_some());
+}
+#[test]
+fn what_cannot_be_moved_takes_its_users_with_it() {
+    let w = world("left", "use std::sync::Mutex;\npub fn low(m: &Mutex<f32>) -> f32 { *m.lock().unwrap() }\npub fn high(m: &Mutex<f32>) -> f32 { low(m) + 1.0 }\npub fn free(x: f32) -> f32 { x + 1.0 }\n");
+    assert!(text(&w, "low").is_none() && text(&w, "high").is_none() && text(&w, "free").is_some());
+}
+#[test]
+fn a_new_list_in_every_round_is_marked() {
+    let w = world("alloc", "pub fn f(rows: &[Vec<f32>], n: usize) -> f32 {\n    let mut t = 0.0;\n    for r in rows {\n        let mut a = vec![0.0f32; n];\n        a[0] = r[0];\n        t += a[0];\n    }\n    t\n}\n");
+    assert!(kinds(&w).contains(&("alloc", 4)));
+}
+#[test]
+fn the_same_heavy_call_in_every_round_is_marked_and_a_changing_one_is_not() {
+    let body = "fn heavy(v: &[f32]) -> f32 { let mut s = 0.0; for x in v { s += x.sin().exp(); } s }\n";
+    let w = world("again", &format!("{body}pub fn f(v: &[f32], k: &[f32]) -> f32 {{\n    let mut t = 0.0;\n    for x in k {{\n        t += x * heavy(v);\n    }}\n    t\n}}\n"));
+    assert!(kinds(&w).contains(&("again", 5)));
+    let w = world("differs", &format!("{body}pub fn f(v: &[Vec<f32>]) -> f32 {{\n    let mut t = 0.0;\n    for x in v {{\n        t += heavy(x);\n    }}\n    t\n}}\n"));
+    assert!(!kinds(&w).iter().any(|k| k.0 == "again"));
+}
+#[test]
+fn a_name_within_a_format_string_counts() {
+    let w = world("format", "fn find(all: &[String], n: &str) -> usize { let mut k = 0; for a in all { if a == n { k += 1; } } k }\npub fn f(all: &[String], side: &[String]) -> usize {\n    let mut t = 0;\n    for s in side {\n        t += find(all, &format!(\"eye_{s}\"));\n    }\n    t\n}\n");
+    assert!(!kinds(&w).iter().any(|k| k.0 == "again"));
+}
+#[test]
+fn a_vector_is_divided_the_way_its_crate_does_it() {
+    let w = world("div", "pub struct V { pub x: f32, pub y: f32, pub z: f32 }\nimpl std::ops::Mul<f32> for V { type Output = V; fn mul(self, s: f32) -> V { V { x: self.x * s, y: self.y * s, z: self.z * s } } }\nimpl std::ops::Div<f32> for V { type Output = V; fn div(self, s: f32) -> V { self * (1.0 / s) } }\npub fn half(v: V) -> V { v / 2.0 }\n");
+    assert!(!text(&w, "half").unwrap().contains('/'));
+}
+#[test]
+fn a_backslash_stays_one() {
+    let w = world("escape", "pub const AT: &str = r\"C:\\a \"\";\n".replace("\\a \"\"", "\\a\"").as_str());
+    assert!(text(&w, "AT").unwrap().contains("\"C:\\\\a\""));
+}
+/// The whole way: a copy whose tests compare, and one that was made wrong on purpose
+#[test]
+fn a_wrong_answer_is_found() {
+    let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-compare", std::process::id()));
+    let (root, copy) = (dir.join("root"), dir.join("copy"));
+    let files = [
+        ("one/Cargo.toml", "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"),
+        ("one/src/lib.rs", "pub fn total(v: &[f32], k: f32) -> f32 {\n    let mut s = 0.0;\n    for x in v { s += x * k; }\n    s\n}\n#[test]\nfn runs() { total(&[1.0, 2.5], 3.0); }\n"),
+    ];
+    for (name, text) in files {
+        for to in [&root, &copy] {
+            std::fs::create_dir_all(to.join(name).parent().unwrap()).unwrap();
+            std::fs::write(to.join(name), text).unwrap();
+        }
+    }
+    let w = World::read(&[root.clone()]);
+    let ts = Types::new(&w);
+    let on = crate::shadow::write(&ts, &Program::make(&ts, false), &root, &copy, &Default::default());
+    assert_eq!(on.len(), 1);
+    let run = |name: &str| {
+        let log = dir.join(name);
+        let ok = std::process::Command::new(env!("CARGO")).args(["test", "--offline", "-q"]).current_dir(copy.join("one")).env("KIN_COMPARE_LOG", &log).env("CARGO_TARGET_DIR", dir.join("target")).output().unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        std::fs::read_to_string(log).unwrap()
+    };
+    let right = run("right.log");
+    assert!(right.contains("good\t") && !right.contains("bad\t"), "{right}");
+    let lib = copy.join("one/src/lib.rs");
+    let text = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, text.replace("s += x * k;", "s += x * k + 0.001;")).unwrap();
+    assert!(run("wrong.log").contains("bad\t"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

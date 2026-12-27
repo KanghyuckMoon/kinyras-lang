@@ -1,0 +1,458 @@
+//! What Rust types become in Kinyras, and which of them it cannot say yet.
+use crate::world::{Id, Mod, What, World};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ty {
+    Unknown,
+    Unit,
+    Never,
+    Bool,
+    /// The Rust name: its range decides what a cast does
+    Int(&'static str),
+    F32,
+    F64,
+    Str,
+    /// Two or three `f32`. The struct it is in Rust, if it is one
+    Vec(Option<Id>, usize),
+    List(Box<Ty>),
+    /// A list whose length is in its type
+    Arr(Box<Ty>, usize),
+    Opt(Box<Ty>),
+    Tuple(Vec<Ty>),
+    Shape(Id),
+    /// A closure
+    Fn(Vec<Ty>, Box<Ty>),
+    /// Kinyras has no such type yet: the missing feature
+    No(String),
+}
+
+impl Ty {
+    pub fn known(&self) -> bool {
+        match self {
+            Ty::Unknown => false,
+            Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => t.known(),
+            Ty::Tuple(v) => v.iter().all(Ty::known),
+            _ => true,
+        }
+    }
+    pub fn float(&self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+    pub fn int(&self) -> bool {
+        matches!(self, Ty::Int(_))
+    }
+    /// An integer of fewer than 64 bits, which has a type of its own: its name and its bits
+    pub fn narrow(&self) -> Option<(&'static str, u32)> {
+        match self {
+            Ty::Int(n) => match *n {
+                "u8" => Some((n, 8)),
+                "u16" => Some((n, 16)),
+                "u32" | "i32" => Some((n, 32)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// What a list or an array holds
+    pub fn item(&self) -> Option<&Ty> {
+        if let Ty::List(t) | Ty::Arr(t, _) = self { Some(t) } else { None }
+    }
+    /// Whether a number or a list written in the text needs to be told that it is this
+    pub fn told(&self) -> bool {
+        match self {
+            Ty::Arr(..) => true,
+            Ty::List(t) | Ty::Opt(t) => t.told(),
+            Ty::Tuple(v) => v.iter().any(Ty::told),
+            t => t.narrow().is_some(),
+        }
+    }
+    pub fn unsigned(&self) -> bool {
+        matches!(self, Ty::Int(n) if n.starts_with('u'))
+    }
+    pub fn missing(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Ty::No(f) => {
+                out.insert(f.clone());
+            }
+            Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => t.missing(out),
+            Ty::Tuple(v) => v.iter().for_each(|t| t.missing(out)),
+            Ty::Fn(v, r) => v.iter().chain([&**r]).for_each(|t| t.missing(out)),
+            _ => {}
+        }
+    }
+    /// Takes over what the other knows and this does not
+    pub fn learn(&mut self, o: &Ty) -> bool {
+        match (&mut *self, o) {
+            (Ty::Unknown, Ty::Unknown | Ty::Never) => false,
+            (Ty::Int(a @ "open"), Ty::Int(b)) if *b != "open" => {
+                *a = b;
+                true
+            }
+            (Ty::Unknown, o) => {
+                *self = o.clone();
+                true
+            }
+            (Ty::List(a), Ty::List(b)) | (Ty::Opt(a), Ty::Opt(b)) => a.learn(b),
+            (Ty::Arr(a, n), Ty::Arr(b, m)) if n == m => a.learn(b),
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => a.iter_mut().zip(b).fold(false, |g, (a, b)| a.learn(b) | g),
+            _ => false,
+        }
+    }
+}
+
+pub const INTS: &[&str] = &["usize", "u64", "u32", "i32", "i64", "isize", "u8", "u16"];
+const MAPS: &[&str] = &["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "BinaryHeap", "IndexMap", "FxHashMap", "FxHashSet"];
+const THREADS: &[&str] = &["Mutex", "RwLock", "Arc", "OnceLock", "LazyLock", "Condvar", "AtomicU64", "AtomicU32", "AtomicUsize", "AtomicBool"];
+const FILES: &[&str] = &["File", "PathBuf", "Path", "Instant", "Duration", "SystemTime", "Command"];
+const POINTERS: &[&str] = &["Box", "Rc", "RefCell", "Cell", "Cow", "PhantomData"];
+
+pub struct Sig {
+    pub params: Vec<Par>,
+    pub ret: Ty,
+    /// Missing features of the signature itself
+    pub no: BTreeSet<String>,
+}
+pub struct Par {
+    pub pat: syn::Pat,
+    pub ty: Ty,
+    /// Lent with `&mut`: the caller sees it change
+    pub inout: bool,
+}
+
+pub struct Types<'a> {
+    pub w: &'a World,
+    vecs: RefCell<HashMap<Id, Option<usize>>>,
+    gaps: RefCell<HashMap<Id, BTreeSet<String>>>,
+    pub sigs: RefCell<HashMap<Id, std::rc::Rc<Sig>>>,
+}
+
+pub fn segments(p: &syn::Path) -> Vec<String> {
+    p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+impl<'a> Types<'a> {
+    pub fn new(w: &'a World) -> Types<'a> {
+        Types { w, vecs: Default::default(), gaps: Default::default(), sigs: Default::default() }
+    }
+
+    /// A struct of `x, y` or `x, y, z`, all `f32`, is a v2 or a v3
+    pub fn vec(&self, id: Id) -> Option<usize> {
+        if let Some(v) = self.vecs.borrow().get(&id) {
+            return *v;
+        }
+        let What::Struct(s) = &self.w.items[id].what else { return None };
+        let n: Vec<String> = s.fields.iter().filter(|f| matches!(&f.ty, syn::Type::Path(p) if p.path.is_ident("f32"))).filter_map(|f| f.ident.as_ref().map(|i| i.to_string())).collect();
+        let r = (n.len() == s.fields.len() && (n == ["x", "y"] || n == ["x", "y", "z"])).then_some(n.len());
+        self.vecs.borrow_mut().insert(id, r);
+        r
+    }
+
+    pub fn vec_like(&self, id: Id) -> Option<usize> {
+        if matches!(self.w.items[id].what, What::Struct(_)) { self.vec(id) } else { None }
+    }
+    pub fn named(&self, id: Id) -> Ty {
+        self.vec(id).map_or(Ty::Shape(id), |n| Ty::Vec(Some(id), n))
+    }
+
+    pub fn ty(&self, at: &Mod, me: Option<&syn::Type>, t: &syn::Type) -> Ty {
+        self.deep(at, me, t, 0)
+    }
+    fn deep(&self, at: &Mod, me: Option<&syn::Type>, t: &syn::Type, deep: usize) -> Ty {
+        let go = |t: &syn::Type| self.deep(at, me, t, deep + 1);
+        if deep > 24 {
+            return Ty::No("recursion".into());
+        }
+        match t {
+            syn::Type::Reference(r) => go(&r.elem),
+            syn::Type::Paren(p) => go(&p.elem),
+            syn::Type::Group(p) => go(&p.elem),
+            syn::Type::Never(_) => Ty::Never,
+            syn::Type::Infer(_) => Ty::Unknown,
+            syn::Type::Tuple(t) if t.elems.is_empty() => Ty::Unit,
+            syn::Type::Tuple(t) => Ty::Tuple(t.elems.iter().map(go).collect()),
+            syn::Type::Slice(s) => Ty::List(Box::new(go(&s.elem))),
+            syn::Type::Array(a) => match (go(&a.elem), self.len(at, me, &a.len, 0)) {
+                (Ty::F32, Some(n @ (2 | 3))) => Ty::Vec(None, n),
+                (t @ Ty::No(_), _) => t,
+                (t, Some(n @ 1..=65536)) => Ty::Arr(Box::new(t), n),
+                (_, Some(_)) => Ty::No("arrays of no items or of more than 65,536".into()),
+                _ => Ty::No("arrays whose length is not a plain number".into()),
+            },
+            syn::Type::ImplTrait(i) => i.bounds.iter().find_map(|b| self.closure(at, me, b)).unwrap_or(Ty::No("traits".into())),
+            syn::Type::TraitObject(i) => i.bounds.iter().find_map(|b| self.closure(at, me, b)).unwrap_or(Ty::No("traits".into())),
+            syn::Type::Path(p) if p.qself.is_none() => self.path(at, me, &p.path, deep),
+            syn::Type::Ptr(_) | syn::Type::BareFn(_) => Ty::No("system calls".into()),
+            _ => Ty::No("traits".into()),
+        }
+    }
+    /// The length of an array: numbers, constants and sums of them
+    pub fn len(&self, at: &Mod, me: Option<&syn::Type>, e: &syn::Expr, deep: usize) -> Option<usize> {
+        if deep > 12 {
+            return None;
+        }
+        let go = |e: &syn::Expr| self.len(at, me, e, deep + 1);
+        match e {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) => i.base10_parse().ok(),
+            syn::Expr::Paren(p) => go(&p.expr),
+            syn::Expr::Group(p) => go(&p.expr),
+            syn::Expr::Cast(p) => go(&p.expr),
+            syn::Expr::Binary(b) => {
+                let (x, y) = (go(&b.left)?, go(&b.right)?);
+                match b.op {
+                    syn::BinOp::Add(_) => x.checked_add(y),
+                    syn::BinOp::Sub(_) => x.checked_sub(y),
+                    syn::BinOp::Mul(_) => x.checked_mul(y),
+                    syn::BinOp::Div(_) => x.checked_div(y),
+                    syn::BinOp::Shl(_) => x.checked_shl(y as u32),
+                    _ => None,
+                }
+            }
+            syn::Expr::Path(p) => {
+                let v = segments(&p.path);
+                let id = self.w.item(at, &v, |w| matches!(w, What::Const { .. })).or_else(|| {
+                    let (last, before) = v.split_last()?;
+                    let o = if before == ["Self"] { me?.clone() } else { syn::parse_str(&before.join("::")).ok()? };
+                    let (Ty::Shape(o) | Ty::Vec(Some(o), _)) = self.ty(at, me, &o) else { return None };
+                    self.w.methods.get(&(o, last.clone()))?.iter().find(|m| matches!(self.w.items[**m].what, What::Const { .. })).copied()
+                })?;
+                let i = &self.w.items[id];
+                let What::Const { value, owner, .. } = &i.what else { return None };
+                self.len(&i.at, owner.as_deref(), value, deep + 1)
+            }
+            _ => None,
+        }
+    }
+    /// `Fn(A, B) -> C`
+    pub fn closure(&self, at: &Mod, me: Option<&syn::Type>, b: &syn::TypeParamBound) -> Option<Ty> {
+        let syn::TypeParamBound::Trait(b) = b else { return None };
+        let s = b.path.segments.last()?;
+        if !["Fn", "FnMut", "FnOnce"].contains(&s.ident.to_string().as_str()) {
+            return None;
+        }
+        let syn::PathArguments::Parenthesized(a) = &s.arguments else { return None };
+        // what is lent to a closure to change has no counterpart
+        if a.inputs.iter().any(|t| matches!(t, syn::Type::Reference(r) if r.mutability.is_some())) {
+            return Some(Ty::No("closures that change what they are given".into()));
+        }
+        let r = match &a.output {
+            syn::ReturnType::Default => Ty::Unit,
+            syn::ReturnType::Type(_, t) => self.ty(at, me, t),
+        };
+        Some(Ty::Fn(a.inputs.iter().map(|t| self.ty(at, me, t)).collect(), Box::new(r)))
+    }
+    fn path(&self, at: &Mod, me: Option<&syn::Type>, p: &syn::Path, deep: usize) -> Ty {
+        let last = p.segments.last().unwrap();
+        let n = last.ident.to_string();
+        let arg = |k: usize| match &last.arguments {
+            syn::PathArguments::AngleBracketed(a) => a.args.iter().filter_map(|a| if let syn::GenericArgument::Type(t) = a { Some(self.deep(at, me, t, deep + 1)) } else { None }).nth(k),
+            _ => None,
+        };
+        let no = |s: &str| Ty::No(s.into());
+        if p.segments.len() == 1 {
+            match n.as_str() {
+                "bool" => return Ty::Bool,
+                "f32" => return Ty::F32,
+                "f64" => return Ty::F64,
+                "str" | "String" => return Ty::Str,
+                "i8" | "i16" | "u128" | "i128" => return no("integers of 8, 16 and 128 bits with a sign"),
+                "char" => return no("text"),
+                "Vec" => return Ty::List(Box::new(arg(0).unwrap_or(Ty::Unknown))),
+                "Option" => return Ty::Opt(Box::new(arg(0).unwrap_or(Ty::Unknown))),
+                "Result" => return no("errors"),
+                "Self" => return me.map_or(no("traits"), |t| self.deep(at, None, t, deep + 1)),
+                _ => {}
+            }
+            if let Some(i) = INTS.iter().find(|i| **i == n) {
+                return Ty::Int(i);
+            }
+        }
+        if let Some(id) = self.w.item(at, &segments(p), |w| matches!(w, What::Struct(_) | What::Enum(_) | What::Alias(_) | What::Other("traits"))) {
+            let i = &self.w.items[id];
+            return match &i.what {
+                What::Alias(a) if a.generics.params.is_empty() => self.deep(&i.at, None, &a.ty, deep + 1),
+                What::Alias(_) => no("generics"),
+                What::Struct(_) | What::Enum(_) => self.named(id),
+                _ => no("traits"),
+            };
+        }
+        match n.as_str() {
+            _ if MAPS.contains(&n.as_str()) => no("maps"),
+            _ if THREADS.contains(&n.as_str()) => no("threads and shared state"),
+            _ if FILES.contains(&n.as_str()) => no("files, processes, time"),
+            _ if POINTERS.contains(&n.as_str()) => no("Box, Rc, Cell"),
+            "Result" => no("errors"),
+            "Vec" => Ty::List(Box::new(arg(0).unwrap_or(Ty::Unknown))),
+            "Option" => Ty::Opt(Box::new(arg(0).unwrap_or(Ty::Unknown))),
+            _ if n.len() <= 2 => no("generics"),
+            _ => no("types of outside crates"),
+        }
+    }
+
+    /// The missing features of a shape and of everything it holds
+    pub fn gaps(&self, id: Id) -> BTreeSet<String> {
+        if let Some(g) = self.gaps.borrow().get(&id) {
+            return g.clone();
+        }
+        let mut out = BTreeSet::new();
+        self.visit(id, &mut HashSet::new(), &mut out);
+        self.gaps.borrow_mut().insert(id, out.clone());
+        out
+    }
+    fn visit(&self, id: Id, seen: &mut HashSet<Id>, out: &mut BTreeSet<String>) {
+        if !seen.insert(id) || self.vec(id).is_some() {
+            return;
+        }
+        let i = &self.w.items[id];
+        let g = match &i.what {
+            What::Struct(s) => &s.generics,
+            What::Enum(s) => &s.generics,
+            _ => return,
+        };
+        for p in &g.params {
+            out.insert(if matches!(p, syn::GenericParam::Lifetime(_)) { "shapes that borrow" } else { "generics" }.into());
+        }
+        if matches!(&i.what, What::Struct(s) if s.fields.is_empty()) {
+            out.insert("shapes without fields".into());
+        }
+        for (_, t) in self.fields(id) {
+            self.inside(&t, seen, out);
+        }
+    }
+    fn inside(&self, t: &Ty, seen: &mut HashSet<Id>, out: &mut BTreeSet<String>) {
+        t.missing(out);
+        match t {
+            Ty::Shape(i) => self.visit(*i, seen, out),
+            Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => self.inside(t, seen, out),
+            Ty::Tuple(v) => v.iter().for_each(|t| self.inside(t, seen, out)),
+            Ty::Fn(..) => {
+                out.insert("closures that are kept".into());
+            }
+            _ => {}
+        }
+    }
+    pub fn needs(&self, t: &Ty) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if !matches!(t, Ty::Fn(..)) {
+            self.inside(t, &mut HashSet::new(), &mut out);
+        }
+        t.missing(&mut out);
+        out
+    }
+
+    /// Names and types of all fields. Those of an enum are written `Alternative.field`
+    pub fn fields(&self, id: Id) -> Vec<(String, Ty)> {
+        let i = &self.w.items[id];
+        let of = |f: &syn::Fields, before: &str| -> Vec<(String, Ty)> {
+            f.iter().enumerate().map(|(k, f)| (format!("{before}{}", f.ident.as_ref().map_or(k.to_string(), |i| i.to_string())), self.ty(&i.at, None, &f.ty))).collect()
+        };
+        match &i.what {
+            What::Struct(s) => of(&s.fields, ""),
+            What::Enum(e) => e.variants.iter().flat_map(|v| of(&v.fields, &format!("{}.", v.ident))).collect(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn field(&self, id: Id, name: &str) -> Option<Ty> {
+        self.fields(id).into_iter().find(|f| f.0 == name).map(|f| f.1)
+    }
+
+    /// Every shape a type is made of
+    pub fn shapes(&self, t: &Ty, out: &mut BTreeSet<Id>) {
+        match t {
+            Ty::Shape(i) => {
+                if out.insert(*i) {
+                    self.fields(*i).iter().for_each(|f| self.shapes(&f.1, out));
+                }
+            }
+            Ty::Vec(Some(i), _) => {
+                out.insert(*i);
+            }
+            Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) => self.shapes(t, out),
+            Ty::Tuple(v) => v.iter().for_each(|t| self.shapes(t, out)),
+            _ => {}
+        }
+    }
+
+    pub fn sig(&self, id: Id) -> std::rc::Rc<Sig> {
+        if let Some(s) = self.sigs.borrow().get(&id) {
+            return s.clone();
+        }
+        let i = &self.w.items[id];
+        let (g, me, of) = match &i.what {
+            What::Fn(f) => (&f.sig, None, None),
+            What::Method { owner, f, of, .. } => (&f.sig, Some(&**owner), of.as_ref()),
+            _ => unreachable!(),
+        };
+        let mut no = BTreeSet::new();
+        // `F: Fn(f32) -> f32` is a parameter of type `any`
+        let mut bounds: HashMap<String, Ty> = HashMap::new();
+        let all = g.generics.params.iter().filter_map(|p| if let syn::GenericParam::Type(t) = p { Some((t.ident.to_string(), &t.bounds)) } else { None });
+        let more = g.generics.where_clause.iter().flat_map(|w| &w.predicates).filter_map(|p| match p {
+            syn::WherePredicate::Type(t) => if let syn::Type::Path(p) = &t.bounded_ty { Some((p.path.get_ident()?.to_string(), &t.bounds)) } else { None },
+            _ => None,
+        });
+        for (n, b) in all.chain(more) {
+            if let Some(t) = b.iter().find_map(|b| self.closure(&i.at, me, b)) {
+                bounds.insert(n, t);
+            }
+        }
+        for p in &g.generics.params {
+            match p {
+                syn::GenericParam::Type(t) if !bounds.contains_key(&t.ident.to_string()) => _ = no.insert("generics".to_string()),
+                syn::GenericParam::Const(_) => _ = no.insert("generics".to_string()),
+                _ => {}
+            }
+        }
+        if matches!(&i.what, What::Method { generic: true, .. }) {
+            no.insert("generics".into());
+        }
+        if of.is_some_and(|t| !["Default", "Add", "Sub", "Mul", "Div", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "From", "Rem"].contains(&t.segments.last().unwrap().ident.to_string().as_str())) {
+            no.insert("traits".into());
+        }
+        if g.unsafety.is_some() || g.abi.is_some() {
+            no.insert("system calls".into());
+        }
+        let mut params = Vec::new();
+        for a in &g.inputs {
+            match a {
+                syn::FnArg::Receiver(r) => {
+                    let ty = me.map_or(Ty::No("traits".into()), |t| self.ty(&i.at, None, t));
+                    let own = r.mutability.is_some() && r.reference.is_none();
+                    params.push(Par { pat: if own { syn::parse_quote!(mut self) } else { syn::parse_quote!(self) }, ty, inout: r.mutability.is_some() && r.reference.is_some() });
+                }
+                syn::FnArg::Typed(t) => {
+                    let mut inout = matches!(&*t.ty, syn::Type::Reference(r) if r.mutability.is_some());
+                    let mut own = &*t.ty;
+                    while let syn::Type::Reference(r) = own {
+                        own = &r.elem;
+                    }
+                    let ty = match own {
+                        syn::Type::Path(p) if p.path.get_ident().is_some_and(|i| bounds.contains_key(&i.to_string())) => bounds[&p.path.get_ident().unwrap().to_string()].clone(),
+                        t => self.ty(&i.at, me, t),
+                    };
+                    inout &= !matches!(ty, Ty::Fn(..));
+                    params.push(Par { pat: (*t.pat).clone(), ty, inout });
+                }
+            }
+        }
+        let ret = match &g.output {
+            syn::ReturnType::Default => Ty::Unit,
+            syn::ReturnType::Type(_, t) => {
+                if matches!(&**t, syn::Type::Reference(r) if r.mutability.is_some()) {
+                    no.insert("giving back a place to change".into());
+                }
+                self.ty(&i.at, me, t)
+            }
+        };
+        for t in params.iter().map(|p| &p.ty).chain([&ret]) {
+            no.extend(self.needs(t));
+        }
+        if matches!(ret, Ty::Fn(..)) {
+            no.insert("closures that are kept".into());
+        }
+        let s = std::rc::Rc::new(Sig { params, ret, no });
+        self.sigs.borrow_mut().insert(id, s.clone());
+        s
+    }
+}

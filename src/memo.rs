@@ -11,8 +11,8 @@ use crate::store::{Entry, Store, hash};
 use crate::tir::Type;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Off: runs plainly, without steps. Watch: runs everything without skipping and only records a hash of each step's result. On.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,11 +60,11 @@ struct Handles {
     waits: HashMap<Born, i64>,
 }
 #[derive(Default)]
-struct Frame {
+pub struct Frame {
     calls: Vec<(u128, u128, u128)>,
     loose: bool,
     /// Seconds used by the steps called inside
-    inner: f64,
+    pub inner: f64,
 }
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
@@ -76,14 +76,15 @@ thread_local! {
 /// A list larger than this is stored apart and the text holds only its hash: a big mesh given to many steps is kept only once
 const PART: usize = 1024;
 const APART: u64 = 1 << 63;
-static MEMO: RwLock<Option<&'static Memo>> = RwLock::new(None);
+static MEMO: AtomicPtr<Memo> = AtomicPtr::new(std::ptr::null_mut());
 pub fn set(m: Memo) -> &'static Memo {
-    let m = Box::leak(Box::new(m));
-    *MEMO.write().unwrap() = Some(m);
+    let m: &'static Memo = Box::leak(Box::new(m));
+    MEMO.store(std::ptr::from_ref(m).cast_mut(), Ordering::Release);
     m
 }
 pub fn get() -> Option<&'static Memo> {
-    *MEMO.read().unwrap()
+    // a memo is never freed
+    unsafe { MEMO.load(Ordering::Acquire).as_ref() }
 }
 
 impl Memo {
@@ -259,7 +260,7 @@ impl Memo {
                     o.extend(s.as_bytes());
                     true
                 }
-                Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3 => {
+                Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3 => {
                     o.extend_from_slice(std::slice::from_raw_parts(p, size(t, &w.shapes)));
                     true
                 }
@@ -284,6 +285,10 @@ impl Memo {
                     let on = p.read() != 0;
                     o.push(u8::from(on));
                     !on || self.write(e, w, p.add(4), o)
+                }
+                Type::Array(e, n) => {
+                    let s = size(e, &w.shapes);
+                    (0..*n).all(|i| self.write(e, w, p.add(i * s), o))
                 }
                 Type::Tuple(v) => {
                     let mut at = 0;
@@ -343,7 +348,7 @@ impl Memo {
                     let n = u32::from_le_bytes(take(from, 4)?.try_into().unwrap());
                     p.cast::<i64>().write_unaligned(rt::word(std::str::from_utf8(take(from, n as usize)?).ok()?));
                 }
-                Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3 => {
+                Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3 => {
                     let b = take(from, size(t, &w.shapes))?;
                     std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
                 }
@@ -378,6 +383,12 @@ impl Memo {
                     p.cast::<u32>().write_unaligned(u32::from(on));
                     if on != 0 {
                         self.read(e, w, from, p.add(4))?;
+                    }
+                }
+                Type::Array(e, n) => {
+                    let s = size(e, &w.shapes);
+                    for i in 0..*n {
+                        self.read(e, w, from, p.add(i * s))?;
                     }
                 }
                 Type::Tuple(v) => {
@@ -612,11 +623,36 @@ pub fn made(k: usize) -> Option<*const u8> {
     Some(p as *const u8)
 }
 
-/// Every step this thread was computing has failed
-pub fn failed(f: &Failure) {
+/// How many steps this thread is computing
+pub fn making() -> usize {
+    OWN.with_borrow(Vec::len)
+}
+/// Runs one item of a `for par` and gives apart what it noted: the items may end in any order
+pub fn apart<X>(f: impl FnOnce() -> X) -> (X, Frame) {
+    FRAMES.with_borrow_mut(|f| f.push(Frame::default()));
+    let x = f();
+    (x, FRAMES.with_borrow_mut(|f| f.pop().unwrap()))
+}
+/// Puts what the items noted into the step around them, in the order of the items. A record must not depend on the cores
+pub fn gather(items: impl Iterator<Item = Frame>, inner: f64) {
+    FRAMES.with_borrow_mut(|f| if let Some(f) = f.last_mut() {
+        f.inner += inner;
+        for i in items {
+            f.loose |= i.loose;
+            for c in i.calls {
+                if !f.calls.contains(&c) {
+                    f.calls.push(c);
+                }
+            }
+        }
+    });
+}
+
+/// The steps this thread was computing, from this one on, have failed
+pub fn failed(f: &Failure, from: usize) {
     let Some(m) = get() else { return };
     let mut g = m.cells.lock().unwrap_or_else(|e| e.into_inner());
-    OWN.with_borrow(|o| o.iter().for_each(|k| { g.insert(*k, Cell::Failed(f.clone())); }));
+    OWN.with_borrow_mut(|o| o.drain(from..).for_each(|k| { g.insert(k, Cell::Failed(f.clone())); }));
     m.wake.notify_all();
 }
 
@@ -625,16 +661,17 @@ fn opaque(i: usize, w: &World) -> bool {
 }
 fn has_opaque(t: &Type, w: &World) -> bool {
     match t {
-        Type::List(t) | Type::Opt(t) => has_opaque(t, w),
+        Type::List(t) | Type::Opt(t) | Type::Array(t, _) => has_opaque(t, w),
         Type::Tuple(v) => v.iter().any(|t| has_opaque(t, w)),
         Type::Shape(i) => opaque(*i, w) || w.shapes[*i].fields.iter().any(|f| has_opaque(&f.1, w)),
         _ => false,
     }
 }
 /// Types whose bytes are the value. Not bool or a value that may be missing, which have unused bytes, nor strings and outside things, which are numbers
-fn solid(t: &Type, w: &World) -> bool {
+pub(crate) fn solid(t: &Type, w: &World) -> bool {
     match t {
-        Type::Int | Type::F32 | Type::F64 | Type::V2 | Type::V3 => true,
+        Type::Int | Type::Small(_) | Type::F32 | Type::F64 | Type::V2 | Type::V3 => true,
+        Type::Array(t, _) => solid(t, w),
         Type::Tuple(v) => v.iter().all(|t| solid(t, w)),
         Type::Shape(i) => !opaque(*i, w) && w.shapes[*i].defaults.iter().all(Option::is_none) && w.shapes[*i].fields.iter().all(|f| solid(&f.1, w)),
         _ => false,
@@ -676,6 +713,7 @@ fn ids(t: &Type, w: &World, p: *const u8, f: &mut dyn FnMut(usize, *mut i64)) {
                 let x = p.cast::<List>().read_unaligned();
                 (0..x.len as usize).for_each(|i| ids(e, w, x.ptr.add(i * size(e, &w.shapes)), f));
             }
+            Type::Array(e, n) => (0..*n).for_each(|i| ids(e, w, p.add(i * size(e, &w.shapes)), f)),
             Type::Opt(e) => if p.read() != 0 { ids(e, w, p.add(4), f) },
             Type::Tuple(v) => {
                 let mut at = 0;

@@ -1,0 +1,64 @@
+# From Rust
+
+Turns Rust into Kinyras, and shows that both give the same answers. It moves what it can and says why the rest stayed.
+
+```
+cd from-rust && cargo build --release
+kin-from-rust write <root> <out> crates
+```
+
+`<root>` is a Rust workspace, `crates` a folder of crates in it. In `<out>` you get:
+
+- `all.kin`: every item that could be moved, with its old place above it. The Kinyras checker has accepted it as one program.
+- `left.tsv`: every item that stayed, how long it is, why, and where the reason was found.
+- `blocks.tsv`: the reasons, the biggest first. `language` is something Kinyras lacks, `converter` something this program
+  cannot do yet, `checker` a text that was written and refused.
+- `marks.tsv`: places where another way of computing would probably be faster.
+
+`kin-from-rust show <root> <place>,<place> crates` prints the Kinyras of single items.
+
+## Are the answers the same?
+
+That a text passes the checker says nothing about its answers. So the Rust program's own tests decide:
+
+```
+cp -r <root> <copy>
+kin-from-rust compare <root> <copy> crates
+cd <copy> && KIN_COMPARE_LOG=/tmp/logs/a.log cargo test
+kin-from-rust report <copy> /tmp/logs
+```
+
+In the copy every moved function runs as before, and then once more as Kinyras exports it, with the same arguments. Results
+and changed arguments must be equal to the bit. Not every call is compared: the first 48 of a function, then ever fewer,
+for about two seconds a function and test program. Arguments of more than two million numbers are left out.
+
+- Functions that no test calls are listed as `never ran`. They are not moved in any useful sense: read them, or write a test.
+- Functions that take a closure, `const fn` and functions made by a macro have no comparison of their own. They count when
+  a function that calls them agreed.
+- `rustc` may refuse a wrapped function. Write its place into `kin-skip.txt` in the copy and run `compare` again.
+
+## Marks
+
+A mark is a question, not a result: nothing is run or measured. The rules look for what made computations faster when they
+were rewritten by hand.
+
+| kind | what it says |
+|---|---|
+| `again` | the same value is worked out more than once |
+| `scan` | everything is looked at and little of it is used |
+| `alloc` | new memory in every round |
+| `layout` | rows that are lists of their own, or one list walked once for every axis |
+| `core` | a long loop on one core whose rounds seem not to need each other |
+| `sort` | a whole sort for a few places of it |
+
+The first column counts the loops around the place, so start at the top. How often a function really runs is not known:
+many marks are right and still not worth the work.
+
+## Limits
+
+- It reads the source and guesses types on its own, without `rustc`. A type it cannot find is a reason to leave the item.
+- `u64` becomes `int`, which has a sign. Division and remainder are written so that the upper half still comes out right.
+  Comparisons are not.
+- Two things differ although nothing was moved wrongly, because Rust itself leaves them open: which zero `min` and `max`
+  give for `0.0` and `-0.0`, and the last digits of `powi`, which the compiler may work out in advance. They show as `differs`.
+- What it writes is as fast as the Rust was, not faster.

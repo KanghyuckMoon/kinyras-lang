@@ -1,0 +1,17 @@
+value STEP -> f32 { 0.5 }
+value TABLE -> [f32] { [1.0, STEP, STEP * STEP] }
+value Row { at: [v3], name: str, mark: (int, bool)?, }
+value Sum { rows: [[f32]], best: Row?, seen: int, }
+
+value weigh(rows: [Row], by: v2, only: int?) -> Sum {
+    let sums = [for par r in rows { [for p in r.at { p.x * by.x + p.y * by.y + STEP }] }];
+    var best: Row? = None;
+    var seen = 0;
+    for r in rows {
+        if let Some(n) = only { if len(r.at) != n { continue; } }
+        seen += len(r.at);
+        best = Some(r);
+    }
+    Sum { rows: sums, best: best, seen: seen }
+}
+value pick(v: [f32], k: int) -> f32 { v[k] }

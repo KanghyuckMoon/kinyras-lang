@@ -1,0 +1,28 @@
+value work(x: f32, rounds: int) -> f32 {
+    var s = x;
+    for i in 0..rounds { s = sin(s) + 1.0; }
+    s
+}
+value twice(n: int) -> f32 {
+    var s = 0.0;
+    for i in 0..n { s += work(f32(i % 4), 20000); }
+    s
+}
+value alone(n: int) -> [f32] {
+    [for i in 0..n { work(f32(i) + 0.5, 20000) }]
+}
+value hit(x: int) -> bool {
+    var s = x;
+    for i in 0..20 { s = rem_euclid(s * 31 + 7, 1000003); }
+    s == 5
+}
+value search(n: int) -> int {
+    var c = 0;
+    for x in 0..n { if hit(x) { c += 1; } }
+    c
+}
+check all_of_it {
+    must twice(400) > 0.0;
+    must len(alone(400)) == 400;
+    must search(400000) >= 0;
+}

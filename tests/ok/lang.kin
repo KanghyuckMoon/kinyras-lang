@@ -115,3 +115,19 @@ check bits_and_f64 {
     must sum(for a in v { a.1 }) > 0.59;
     must sum(for i in 0..3 { grown(i) }) == 6;
 }
+
+// the fields of a value are computed in the order written, whatever they hold
+value Mixed { a: int, b: [int; 2], c: int, d: [int], e: int, }
+value Either { Many { a: [int], b: int }, One(int, [int; 2]), }
+value step(r: &mut int) -> int { r += 1; r }
+value longer(v: &mut [int]) -> int { push(&mut v, 7); len(v) }
+check fields_are_computed_in_the_order_written {
+    var r = 0;
+    must Mixed { a: step(&mut r), b: [step(&mut r), step(&mut r)], c: step(&mut r), d: [step(&mut r)], e: step(&mut r) } == Mixed { a: 1, b: [2, 3], c: 4, d: [5], e: 6 };
+    must Mixed { e: r, d: [for i in 0..2 { step(&mut r) }], c: r, b: [step(&mut r); 2], a: r } == Mixed { a: 9, b: [9, 9], c: 8, d: [7, 8], e: 6 };
+    must Either::Many { b: r, a: [step(&mut r)] } == Either::Many { a: [10], b: 9 };
+    must Either::One(step(&mut r), [r, step(&mut r)]) == Either::One(11, [11, 12]);
+    var v = [1];
+    must Mixed { d: v, a: longer(&mut v), b: [0, 0], c: len(v), e: longer(&mut v) } == Mixed { a: 2, b: [0, 0], c: 2, d: [1], e: 3 };
+    must (r, step(&mut r), [r, step(&mut r)][..], r) == (12, 13, [13, 14], 14);
+}

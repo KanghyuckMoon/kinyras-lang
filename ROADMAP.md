@@ -10,7 +10,15 @@ used. If it is slower, the language is fixed first.
 - Checks that run without a build: reading, types, machine code
 - Computing again only what changed, with results kept between runs
 - Export to Rust
-- Two real computations moved over and compared with their Rust originals
+- Export to Rust that people can keep and edit (`plain`)
+- Real computations moved over and compared with their Rust originals
+- Changing formulas inside a running Rust program (`kin rust .. -- live=names`)
+- The same for heavy computations with lists, at full speed (`plug=names`)
+- `for par` on all cores without a build
+- Choices (enums) and `match`, with a check that no value is forgotten
+- Lists of a fixed length and narrow integers that wrap around (`[f32; 4]`, `u8` to `u32`, `i32`)
+- A converter from Rust (`from-rust`) that compares the answers of both and marks what could be computed in a better way
+- Reading and writing JSON and TOML (`as data`), and values that can fail (`T!` and `?`)
 
 ## 1. Use exported Rust in a real product (in progress)
 Keep the Kinyras source as the original and ship the Rust that `kin rust` writes. It should run about as fast as Rust
@@ -18,11 +26,13 @@ written by hand, and a test should fail if the two ever drift apart.
 
 ## 2. Move more computations, one at a time
 - Start new computations in Kinyras
-- Add what they turn out to need. Recursion and `match` are known gaps
+- Add what they turn out to need. What blocks the most of our own Rust, in order: errors of more than
+  one kind, text that is built and taken apart, maps, data without a fixed shape
 - Lay out data and handle several items at once automatically, to close the speed gap with Rust
 
 ## 3. Shaders
-Write a formula once and run it on both the CPU and the GPU, so the two cannot disagree.
+Write a formula once and run it on both the CPU and the GPU, so the two cannot disagree. Formulas already go to Slang
+(`kin slang`). Next: whole passes, with their buffers, textures and rays.
 
 ## 4. The outside world
 Files, windows and the graphics card, so that a program does not need a Rust host.

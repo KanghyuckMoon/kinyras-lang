@@ -1,17 +1,26 @@
+![Kinyras: develop in Kinyras, ship Rust and shaders](assets/hero.png)
+
 # Kinyras
 
-**A language for developing heavy computations without waiting for the compiler after every edit.**
+**Develop in Kinyras. Ship Rust and shaders.**
 
-Rust is fast once it is built. But each time you change a line, you wait for the build, and then for every test to
-compute everything again. Kinyras is for that part of the work: you edit, and the checks answer right away.
+Kinyras is a language for developing heavy computations: geometry, simulation, procedural generation, images. You edit,
+and the checks answer right away, because nothing is built and only what the edit touched is computed again. When it
+works, `kin rust` writes it as Rust that you can keep and edit, and `kin slang` writes formulas as shader code.
 
-- **No build step.** Source goes straight to machine code in a few milliseconds.
+- **No build step.** Source goes straight to machine code in milliseconds.
 - **Only what changed is computed again.** Results are kept between runs. After an edit, Kinyras reruns the steps whose
   code or input really changed, and stops as soon as a result comes out the same as before.
-- **Export to Rust when you are done.** `kin rust` writes the program as Rust source, so your product does not need Kinyras.
+- **You are not tied to it.** The exported Rust keeps your names, functions and comments, and needs nothing from Kinyras.
 
-It is an early experiment, good for number-heavy code such as geometry, simulation and procedural generation. It is not
-a general-purpose language yet: see [what is missing](#what-is-missing).
+It is an early experiment, not a general-purpose language: see [what is missing](#what-is-missing). It is public because
+[we would like help](#help-wanted).
+
+![A mountain lake. Numbers in the source are changed, and each time the picture is drawn again](assets/demo.gif)
+
+This is [examples/picture.kin](examples/picture.kin), about 150 lines, running on the CPU. On a 4-core cloud machine a new
+picture shows about 0.2 seconds after you save. The first one takes about a second, and so does an edit of the erosion.
+[Run it yourself](#see-it-move).
 
 ## Try it
 
@@ -24,7 +33,7 @@ cargo build --release
 target/release/kin check examples/terrain.kin
 ```
 
-The first run computes everything:
+Building takes one to two minutes, once. Then the first run computes everything:
 
 ```
 3 checks, 3 passed. read 0.4 ms, prepare 0.2 ms, check 625.7 ms (of which compiling 5.5 ms, 6 KB)
@@ -38,6 +47,40 @@ and run it again. The terrain is not eroded a second time:
 3 checks, 3 passed. read 0.6 ms, prepare 0.2 ms, check 4.8 ms (of which compiling 2.0 ms, 1 KB)
 steps run: 3, skipped as unchanged: 11
 ```
+
+Your times will differ, and a line with the slowest steps may follow.
+
+### See it move
+
+```
+cargo run --release --example picture
+```
+
+Open http://localhost:7878, then change `SUN` or `WATER` at the top of `examples/picture.kin` in your editor and save. The
+picture follows. A mistake is shown below the picture, with its place and a fix. Ctrl+C ends it.
+
+### Take the Rust and go
+
+```
+target/release/kin rust examples/terrain.kin -- plain tests > terrain.rs
+rustc -O --edition 2024 --test terrain.rs && ./terrain
+```
+
+`plain` writes Rust to read and edit: every value is a function of its own, comments stay, and only the helpers that are
+used are included. `tests` adds the checks as `#[test]`.
+
+```rust
+/// Material slides down wherever the slope is steeper than `talus`
+pub fn eroded(heights: &[f32], size: i64, talus: f32, rounds: i64) -> Vec<f32> {
+    let mut h: Vec<f32> = heights.to_vec();
+    for _round in 0..rounds {
+        let mut next: Vec<f32> = h.to_vec();
+        for y in 1..size - 1 {
+            for x in 1..size - 1 {
+                let k: i64 = y * size + x;
+```
+
+If you would rather keep the Kinyras source as the original and only build the Rust, leave `plain` out.
 
 ## What it looks like
 
@@ -72,6 +115,7 @@ The whole language is described in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 |---|---|
 | [examples/tour.kin](examples/tour.kin) | the language in one page |
 | [examples/terrain.kin](examples/terrain.kin) | a pipeline in stages, to see what is skipped after an edit |
+| [examples/picture.kin](examples/picture.kin) | a landscape drawn from that terrain, with its viewer in [picture.rs](examples/picture.rs). It needs both files: `kin check examples/terrain.kin examples/picture.kin` |
 | [examples/host.rs](examples/host.rs) | calling Kinyras from Rust, with a value computed by Rust: `cargo run --release --example host` |
 | [examples/compare.sh](examples/compare.sh) | the same edits timed in Kinyras and in Rust |
 
@@ -81,7 +125,13 @@ The whole language is described in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 |---|---|
 | `kin check file.kin.. [-- part of a name]` | runs the checks |
 | `kin run name file.kin.. [-- JSON ..]` | computes one value and prints it as JSON |
+| `kin slow file.kin.. [-- part of a name]` | runs the checks and tells which lines take the time and what could be left out. A value's name and its arguments work too |
 | `kin rust file.kin.. [-- tests json]` | prints the program as Rust. `tests` adds the checks as `#[test]`, `json` adds serde to the shapes |
+| `kin rust file.kin.. -- plain` | Rust to keep and edit by hand. Can be combined with `tests` and `json` |
+| `kin rust file.kin.. -- live=name,name` | Rust as in the first form, and a running Rust program built with its cargo feature `live` can swap the named values for ones compiled from changed source (`src/live.rs`) |
+| `kin rust file.kin.. -- plug=name,name` | the same idea for heavy values that take and give lists: the changed file alone is compiled with `rustc` in about a second, by `kin plug` (`src/plug.rs`) |
+| `kin plug file.kin.. -- name,name library` | compiles those values from changed source into a library for the running program |
+| `kin slang file.kin.. -- name,name [prefix]` | prints formulas as [Slang](https://shader-slang.org), for a shader |
 
 ```
 target/release/kin run path examples/tour.kin -- '{"at":[0,2,0]}' 0.1 3
@@ -89,7 +139,11 @@ target/release/kin run path examples/tour.kin -- '{"at":[0,2,0]}' 0.1 3
 
 Windows shells need the inner quotes escaped: `'{\"at\":[0,2,0]}'` in PowerShell 5.1, `"{\"at\":[0,2,0]}"` in cmd.
 
+![One formula in Kinyras, and what it becomes in Rust and in Slang](assets/one-source.png)
+
 ## How fast is it?
+
+![Heights, erosion, light: after an edit of the sun, only the light is computed again](assets/only-what-changed.png)
 
 **You can measure this yourself.** `examples/compare.sh` makes three edits to the terrain example and times each one from
 saving the file until all checks have finished. The Rust side is the same program exported by `kin rust`, built with
@@ -98,40 +152,29 @@ Git Bash, with everyday apps open):
 
 | edit | Kinyras, Linux | Rust, Linux | Kinyras, Windows | Rust, Windows |
 |---|---|---|---|---|
-| a limit in a check | 11 ms | 391 ms | 63 ms | 619 ms |
-| the last stage | 13 ms | 379 ms | 70 ms | 703 ms |
-| the slow stage | 655 ms | 392 ms | 657 ms | 612 ms |
+| a limit in a check | 20 ms | 413 ms | 63 ms | 619 ms |
+| the last stage | 23 ms | 403 ms | 70 ms | 703 ms |
+| the slow stage | 841 ms | 413 ms | 657 ms | 612 ms |
 
-These times include starting the program. The Windows times are from a slightly older version of the Rust export. We have not looked into why the two quick edits take longer on Windows.
+These times include starting the program. Another cloud machine of the same kind gave 11, 13 and 655 ms for Kinyras, so
+measure on your own. The Windows times are from an older version.
 
 The last row is the honest other side: when an edit really changes the expensive part, it has to be computed, and Kinyras
 machine code is slower than optimised Rust.
 
-**You cannot check these numbers yourself**, because the programs are private. We moved two geometry computations from a
-3D modelling project from Rust to Kinyras, and measured on 4-core cloud Linux machines:
-
-- *UV unwrapping, 1,470 lines of Rust.* Median from edit to finished checks over 10 edits: **Kinyras 6.9 s, Rust 40.9 s**.
-  - The 10 edits were made up for the test, spread over the stages. They are not from real history.
-  - The Rust tests also build every result twice to see that it is repeatable. Without that, Rust takes 28.7 s.
-  - The best edits took 0.1 s and the worst, which changed an early stage, 34 s.
-- *Another geometry computation, 2,164 lines of Rust.* Over 12 real edits: 0.16 s, and 1.57 s with skipping turned off.
-  Rust takes about 8.5 s; that figure is estimated from a few builds, not measured edit by edit.
-
-In both, results matched the Rust originals to the bit.
-
 What it costs:
 
-- **Computing everything from scratch, Kinyras took about 1.3 times as long as Rust** on the UV computation (54.4 s against
-  42.6 s on one core).
-- It used up to 242 MB of memory there, against 34 MB for Rust, and 57 MB on disk for kept results.
+- **Rust is usually faster once it is built.** Kinyras has a quick compiler, not an optimising one. For final speed, export.
 - Skipping helps when a computation has stages. If it is one long loop, an edit inside means running all of it again.
+- Kept results take disk space (`KIN_STORE=off` turns them off), and computing without a build takes more memory than Rust does.
 
 ## What is missing
 
-- Recursion, `match`, enums, generics, methods and modules
-- Reading files, the network, graphics, windows, threads: only numbers in, numbers out. Anything else has to come from a
+- Recursion, generics, methods of your own, and modules
+- Reading files, the network, graphics, windows: only numbers in, numbers out. Anything else has to come from a
   host program written in Rust
-- Shaders and GPU code
+- Compute on the GPU by itself. Formulas can be exported to Slang for a shader, but buffers, textures and the start of the work
+  are written in Slang by hand
 - Checking of physical units
 - An optimising release build of its own. The way to ship is to export Rust
 - Editor support, a debugger, a package manager
@@ -142,13 +185,21 @@ The words `ask`, `fact` and `step`, a tolerance in `same`, and ways marked `tria
 
 [ROADMAP.md](ROADMAP.md) says what comes next.
 
+## Help wanted
+
+The most useful thing you can do is **write something small in it and tell us where it hurt**: a message that did not help, a
+word you expected, an edit that computed too much. [HELP_WANTED.md](HELP_WANTED.md) lists work that is ready to be picked
+up, from an afternoon to a month. [CONTRIBUTING.md](CONTRIBUTING.md) says how changes get in.
+
 ## How it works
 
 `syntax.rs` reads the text, `check.rs` resolves names and types into the tree in `tir.rs`, and `jit.rs` turns that into
 machine code with [Cranelift](https://cranelift.dev). `key.rs` gives every step a key made from its code, `memo.rs`
-decides what to run again, and `store.rs` keeps results on disk. `rust_out.rs` writes Rust. `rt.rs` holds what machine
-code calls while running, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
+decides what to run again, and `store.rs` keeps results on disk. `rust_out.rs` writes Rust, `plain.rs` makes it pleasant to read, and `slang_out.rs` writes Slang. `rt.rs` holds what machine
+code calls while running, `par.rs` spreads `for par` over the cores, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
 standard library.
+
+[`from-rust`](from-rust) is a program of its own: it turns existing Rust into Kinyras and compares the answers of both.
 
 `cargo test` checks that skipping never gives a wrong answer, and that the examples and the manual still work.
 

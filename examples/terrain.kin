@@ -5,7 +5,7 @@
 
 value SIZE -> int { 256 }
 
-// Smooth random heights, added up over several sizes
+// One random number for each corner of a grid
 value corner(x: int, y: int, layer: int) -> f32 {
     var r = rng(x * 73856093 + y * 19349663, layer);
     rand(&mut r)
@@ -16,6 +16,7 @@ value noise(x: f32, y: f32, layer: int) -> f32 {
     let v = smoothstep(0.0, 1.0, y - floor(y));
     lerp(lerp(corner(i, j, layer), corner(i + 1, j, layer), u), lerp(corner(i, j + 1, layer), corner(i + 1, j + 1, layer), u), v)
 }
+// Smooth random heights, added up over several sizes
 value raw_heights(size: int) -> [f32] {
     [for k in 0..size * size {
         let (x, y) = (f32(k % size) / f32(size), f32(k / size) / f32(size));

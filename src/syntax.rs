@@ -2,7 +2,7 @@
 use crate::Fail;
 
 /// A place in the text: file number and byte offset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Pos {
     pub file: u16,
     pub at: u32,
@@ -14,6 +14,20 @@ pub enum Ty {
     List(Box<Ty>),
     Opt(Box<Ty>),
     Tuple(Vec<Ty>),
+    /// `[T; n]`
+    Array(Box<Ty>, i64),
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Ty::Name(n) => f.write_str(if n == "String" { "str" } else { n }),
+            Ty::List(t) => write!(f, "[{t}]"),
+            Ty::Opt(t) => write!(f, "{t}?"),
+            Ty::Tuple(v) => write!(f, "({})", v.iter().map(Ty::to_string).collect::<Vec<_>>().join(", ")),
+            Ty::Array(t, n) => write!(f, "[{t}; {n}]"),
+        }
+    }
 }
 
 /// `x: T` or `x: &mut T`.
@@ -87,27 +101,66 @@ pub enum Kind {
     Gather(Gather, Box<Loop>),
     Shape(String, Vec<(String, Expr)>, Option<Box<Expr>>),
     If(Box<Cond>, Block, Option<Block>),
+    Match(Box<Expr>, Vec<Arm>),
+    /// `matches!(e, pattern)`
+    Is(Box<Expr>, Box<Pat>),
+    /// `Colour::Red`, `Colour::Mix { a, b }`, `Colour::Grey(0.5)`: one alternative of a choice
+    Pick(String, String, Fill),
+    /// What the fields of the other alternatives of a choice hold. Never written in the text
+    Zero,
     Block(Block),
     Mut(Box<Expr>),
     Lambda(Vec<String>, Box<Expr>),
     As(Box<Expr>, Ty),
+    /// `e?`: the answer, or leaves the value with the reason why there is none
+    Try(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
 pub enum Cond {
     Yes(Expr),
-    /// `if let Some(p) = e`
-    Some(Pat, Expr),
+    /// `if let pattern = e`
+    Let(Pat, Expr),
+}
+
+/// `pattern if guard => body`
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pos: Pos,
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+    pub body: Block,
+}
+
+/// What follows the name of an alternative
+#[derive(Clone, Debug)]
+pub enum Fill {
+    None,
+    Tuple(Vec<Expr>),
+    Named(Vec<(String, Expr)>),
 }
 
 #[derive(Clone, Debug)]
 pub enum Pat {
+    /// Gives a name. `_` gives none
     Name(String),
     Tuple(Vec<Pat>),
+    // the rest only where something may not match: match, matches!, if let, while let, let .. else
+    Some(Box<Pat>),
+    None,
+    /// A number, a string, true, false or the name of a value without parameters
+    Is(Expr),
+    /// from, to, whether `to` is included
+    Range(Option<Expr>, Option<Expr>, bool),
+    /// The choice, the alternative, its fields. The last says whether `..` stands for the fields not named
+    Pick(Pos, String, String, Vec<(String, Pat)>, bool),
+    Or(Vec<Pat>),
 }
 
 #[derive(Clone, Debug)]
 pub struct Loop {
+    /// `for par`: the items may be computed at the same time
+    pub par: bool,
     pub pat: Pat,
     pub inout: bool,
     pub over: Over,
@@ -135,8 +188,8 @@ pub struct Stmt {
 #[derive(Clone, Debug)]
 pub enum Do {
     Let(Pat, bool, Option<Ty>, Expr),
-    /// `let Some(x) = e else { .. };`
-    LetSome(Pat, Expr, Block),
+    /// `let pattern = e else { .. };`
+    LetElse(Pat, Expr, Block),
     Set(Expr, Option<Op>, Expr),
     For(Loop),
     While(Cond, Block),
@@ -147,12 +200,29 @@ pub enum Do {
     Expr(Expr),
 }
 
+/// How a shape or a choice is written in a file: what follows `as data`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InFile {
+    /// Names in the file that are not in the source are passed over
+    pub open: bool,
+    /// How names are written when nothing else is said: `names "snake_case"`
+    pub names: Option<String>,
+    /// The field that says which alternative it is, beside the others: `tag "kind"`
+    pub tag: Option<String>,
+    /// `field as "name"`, `Alternative as "name"`, and `Alternative.field`
+    pub keys: Vec<(String, String)>,
+    /// Fields not written while they are at their default
+    pub omit: Vec<String>,
+}
+
 /// One declaration. `text` is the original source, used for keys.
 #[derive(Clone, Debug)]
 pub struct Decl {
     pub pos: Pos,
     pub name: String,
     pub what: What,
+    /// `as data`, only for shapes and choices
+    pub data: Option<InFile>,
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +231,8 @@ pub struct Value {
     pub ret: Option<Ty>,
     pub life: String,
     pub kept: bool,
+    /// `kept 1024`: exported Rust remembers this many answers
+    pub places: Option<i64>,
     pub reads: Vec<(String, Pos)>,
     pub truth: Option<Block>,
     /// None = to the bit
@@ -181,6 +253,8 @@ pub struct Way {
 #[derive(Clone, Debug)]
 pub enum What {
     Shape(Vec<(Param, Option<Expr>)>),
+    /// The alternatives: name, whether the fields are written `(..)`, fields
+    Choice(Vec<(String, bool, Vec<(String, Ty)>)>),
     Value(Value),
     Way(Way),
     /// condition, number, unit
@@ -205,6 +279,7 @@ const SYM: &[&str] = &[
     "..=", "->", "=>", "|>", "<=", ">=", "==", "!=", "&&", "||", "??", "..", "+=", "-=", "*=", "/=", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "+", "-", "*", "/", "%", "<", ">", "=", "!", "&",
     "|", "?",
 ];
+const NAMES: [&str; 8] = ["lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "SCREAMING-KEBAB-CASE"];
 const WORDS: [&str; 6] = ["value", "way", "ask", "fact", "step", "check"];
 
 type R<X> = Result<X, Fail>;
@@ -215,14 +290,23 @@ pub struct Parser {
     file: u16,
     /// Inside `if x {`, `name {` is not read as a shape.
     bare: bool,
+    /// The types written as `T!`
+    tries: Vec<Ty>,
+}
+
+/// `T!` as a choice: `Ok(T)` or `Err(str)`
+pub fn tried(pos: Pos, t: Ty) -> Decl {
+    let one = |n: &str, t| (n.to_string(), true, vec![("0".to_string(), t)]);
+    Decl { pos, name: format!("{t}!"), what: What::Choice(vec![one("Ok", t), one("Err", Ty::Name("str".into()))]), data: None }
 }
 
 pub fn read(file: u16, src: &str) -> R<Vec<Decl>> {
-    let mut p = Parser { toks: lex(file, src)?, i: 0, file, bare: false };
+    let mut p = Parser { toks: lex(file, src)?, i: 0, file, bare: false, tries: Vec::new() };
     let mut out = Vec::new();
     while p.toks[p.i].0 != T::End {
         out.push(p.decl()?);
     }
+    out.extend(p.tries.drain(..).map(|t| tried(Pos { file, at: 0 }, t)));
     Ok(out)
 }
 
@@ -247,7 +331,14 @@ fn lex(file: u16, s: &str) -> R<Vec<(T, u32)>> {
             out.push((T::Id(s[at..i].into()), at as u32));
         } else if c.is_ascii_digit() {
             let mut real = false;
-            while i < b.len() {
+            let hex = b[i] == b'0' && b.get(i + 1) == Some(&b'x');
+            if hex {
+                i += 2;
+                while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            while !hex && i < b.len() {
                 if b[i].is_ascii_digit() || b[i] == b'_' {
                     i += 1;
                 } else if b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) && !real {
@@ -262,21 +353,21 @@ fn lex(file: u16, s: &str) -> R<Vec<(T, u32)>> {
             }
             let text = s[at..i].replace('_', "");
             // suffixes such as 1.0f32, 170f32, 1u32 are read and dropped
-            for tail in ["f32", "i64", "usize", "u32", "i32"] {
+            for tail in ["f32", "i64", "usize", "u32", "i32", "u16", "u8"] {
                 if s[i..].starts_with(tail) {
+                    if tail.len() < 4 && !["f32", "i64"].contains(&tail) {
+                        return Err(Fail::new(Pos { file, at: at as u32 }, "K001", format!("a number does not end in {tail}"), "a number has the type that is wanted where it stands", format!("write {tail}({text})")));
+                    }
                     real |= tail == "f32";
                     i += tail.len();
                     break;
                 }
             }
-            out.push((if real { T::Float(text.parse().unwrap(), text.parse().unwrap()) } else { T::Int(text.parse().map_err(|_| Fail::new(Pos { file, at: at as u32 }, "K001", "number too large", "integers have at most 64 bits", "use a smaller number"))?) }, at as u32));
+            out.push((if real { T::Float(text.parse().unwrap(), text.parse().unwrap()) } else { T::Int(text.strip_prefix("0x").map_or_else(|| text.parse(), |h| i64::from_str_radix(h, 16)).map_err(|_| Fail::new(Pos { file, at: at as u32 }, "K001", "number too large", "integers have at most 64 bits", "use a smaller number"))?) }, at as u32));
         } else if c == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += 1;
-            }
-            out.push((T::Str(s[at + 1..i.min(b.len())].into()), at as u32));
-            i += 1;
+            let (text, end) = quoted(s, at).map_err(|(at, what, fix)| Fail::new(Pos { file, at: at as u32 }, "K001", what, "strings are written as in Rust", fix))?;
+            out.push((T::Str(text), at as u32));
+            i = end;
         } else if let Some(x) = SYM.iter().find(|x| s[i..].starts_with(**x)) {
             out.push((T::Sym(x), at as u32));
             i += x.len();
@@ -286,6 +377,32 @@ fn lex(file: u16, s: &str) -> R<Vec<(T, u32)>> {
     }
     out.push((T::End, s.len().saturating_sub(1) as u32));
     Ok(out)
+}
+
+/// The string that opens at `at`, and where the text goes on after it
+fn quoted(s: &str, at: usize) -> std::result::Result<(String, usize), (usize, &'static str, &'static str)> {
+    let mut out = String::new();
+    let mut chars = s[at + 1..].char_indices().map(|(i, c)| (at + 1 + i, c));
+    while let Some((i, c)) = chars.next() {
+        out.push(match c {
+            '"' => return Ok((out, i + 1)),
+            '\\' => match chars.next().map(|x| x.1) {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('0') => '\0',
+                Some(c @ ('\\' | '"' | '\'')) => c,
+                Some('u') => {
+                    let hex: String = chars.by_ref().map(|x| x.1).take_while(|c| *c != '}' && *c != '"').collect();
+                    let c = hex.strip_prefix('{').and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32);
+                    c.ok_or((i, "not a character", "write \\u{e9} with the number of a character, or the character itself"))?
+                }
+                _ => return Err((i, "unknown escape in a string", "use \\n \\t \\r \\0 \\\\ \\\" or \\u{e9}; write \\\\ for a backslash")),
+            },
+            c => c,
+        });
+    }
+    Err((at, "this string does not end", "close it with \""))
 }
 
 impl Parser {
@@ -361,7 +478,8 @@ impl Parser {
                 match (&t, n) {
                     (Ty::Name(x), T::Int(2)) if x == "f32" => Ty::Name("v2".into()),
                     (Ty::Name(x), T::Int(3)) if x == "f32" => Ty::Name("v3".into()),
-                    _ => return self.fail("K002", "there are no fixed-length lists", "two f32 are a v2, three are a v3, everything else is [T]", "write [T]"),
+                    (_, T::Int(n @ 1..=65536)) => Ty::Array(Box::new(t), n),
+                    _ => return self.fail("K002", "the length of an array must be a number from 1 to 65536", "the length is a part of the type", "write [T; 4], or [T] for a list of any length"),
                 }
             } else {
                 self.need("]", "at the end of the list type")?;
@@ -378,31 +496,108 @@ impl Parser {
             let n = self.id("a type")?;
             match n.as_str() {
                 "V" | "point" | "dir" => Ty::Name("v3".into()),
-                "usize" | "u32" | "i32" | "i64" | "u64" => Ty::Name("int".into()),
+                "usize" | "i64" | "u64" => Ty::Name("int".into()),
                 "Option" | "Vec" if self.sym("<") => {
                     let t = self.ty()?;
                     self.need(">", "at the end of the type")?;
                     if n == "Vec" { Ty::List(Box::new(t)) } else { Ty::Opt(Box::new(t)) }
                 }
+                "Result" if self.sym("<") => {
+                    let t = self.ty()?;
+                    if self.sym(",") && self.ty()?.to_string() != "str" {
+                        return self.fail("K002", "the reason of a failure is always a `str`", "there is one type for all failures, so that `?` can hand them on", "write T!");
+                    }
+                    self.need(">", "at the end of the type")?;
+                    self.tried(t)
+                }
                 _ => Ty::Name(n),
             }
         };
-        while self.sym("?") {
-            t = Ty::Opt(Box::new(t));
+        loop {
+            if self.sym("?") {
+                t = Ty::Opt(Box::new(t));
+            } else if self.sym("!") {
+                t = self.tried(t);
+            } else {
+                return Ok(t);
+            }
         }
-        Ok(t)
     }
-    fn params(&mut self, end: &str) -> R<Vec<(Param, Option<Expr>)>> {
+    /// `T!`: the answer or why there is none. It is a choice like any other
+    fn tried(&mut self, t: Ty) -> Ty {
+        let n = format!("{t}!");
+        if !self.tries.contains(&t) {
+            self.tries.push(t);
+        }
+        Ty::Name(n)
+    }
+    fn text(&mut self, place: &str) -> R<String> {
+        if let T::Str(x) = self.t().clone() {
+            self.i += 1;
+            return Ok(x);
+        }
+        self.fail("K002", format!("expected a name in quotes {place}"), "it is how a file writes it", "write it in quotes: \"name\"")
+    }
+    /// `as data open names "snake_case" tag "kind"`
+    fn data(&mut self) -> R<Option<InFile>> {
+        if !self.kw("as") {
+            return Ok(None);
+        }
+        if !self.kw("data") {
+            return self.fail("K002", "expected `data` after `as`", "a shape that files hold is written `value Name as data { .. }`", "write data");
+        }
+        let mut d = InFile::default();
+        loop {
+            if self.kw("open") {
+                d.open = true;
+            } else if self.kw("names") {
+                let n = self.text("after `names`")?;
+                if !NAMES.contains(&n.as_str()) {
+                    self.i -= 1;
+                    return self.fail("K002", format!("`{n}` is not a way to write names"), format!("the ways are: {}", NAMES.join(", ")), near(&n, &NAMES.map(String::from)).map_or("use one of these, or write one name with `as \"name\"`".into(), |y| format!("did you mean \"{y}\"?")));
+                }
+                d.names = Some(n);
+            } else if self.kw("tag") {
+                d.tag = Some(self.text("after `tag`")?);
+            } else {
+                return Ok(Some(d));
+            }
+        }
+    }
+    /// `as "name"` after the name of a field or an alternative
+    fn key(&mut self, name: &str, data: &mut Option<InFile>) -> R<()> {
+        if !self.is_kw("as") {
+            return Ok(());
+        }
+        let Some(d) = data else {
+            return self.fail("K002", format!("`{name}` has a name for files, but its shape is not for files"), "only a shape written `as data` is read and written", "value Name as data { .. }");
+        };
+        self.i += 1;
+        d.keys.push((name.into(), self.text("after `as`")?));
+        Ok(())
+    }
+    fn params(&mut self, end: &str, data: &mut Option<InFile>) -> R<Vec<(Param, Option<Expr>)>> {
         let mut v = Vec::new();
         while !self.sym(end) {
             let mut inout = self.kw("mut");
             let name = self.id("a parameter")?;
+            self.key(&name, data)?;
             self.need(":", "after the name")?;
             if self.sym("&") {
                 inout |= self.kw("mut");
             }
             let ty = self.ty()?;
             let default = if self.sym("=") { Some(self.expr()?) } else { None };
+            if self.is_kw("omit") {
+                if default.is_none() && !matches!(ty, Ty::Opt(_)) {
+                    return self.fail("K002", format!("`{name}` has no default"), "`omit` leaves a field out of the file while it is at its default", format!("{name}: type = default omit"));
+                }
+                let Some(d) = data else {
+                    return self.fail("K002", "`omit` is used in a shape that is not for files", "only a shape written `as data` is read and written", "value Name as data { .. }");
+                };
+                self.i += 1;
+                d.omit.push(name.clone());
+            }
             v.push((Param { name, ty, inout }, default));
             if !self.sym(",") && !self.sym(";") {
                 self.need(end, "at the end of the parameters")?;
@@ -417,23 +612,40 @@ impl Parser {
         match word.as_str() {
             "value" => {
                 let name = self.id("a value")?;
-                if self.sym("{") {
-                    return Ok(Decl { pos, name, what: What::Shape(self.params("}")?) });
+                let mut data = self.data()?;
+                if self.is("{") && matches!(self.ahead(1), T::Id(x) if x.starts_with(|c: char| c.is_ascii_uppercase())) && !matches!(self.ahead(2), T::Sym(":")) {
+                    return Ok(Decl { pos, name, what: What::Choice(self.choice(&mut data)?), data });
                 }
-                let params = if self.sym("(") { self.params(")")?.into_iter().map(|p| p.0).collect() } else { Vec::new() };
+                if self.sym("{") {
+                    let fields = self.params("}", &mut data)?;
+                    if data.as_ref().is_some_and(|d| d.tag.is_some()) {
+                        return Err(Fail::new(pos, "K002", format!("`{name}` has a tag, but no alternatives"), "a tag says which alternative of a choice it is", "remove the tag"));
+                    }
+                    return Ok(Decl { pos, name, what: What::Shape(fields), data });
+                }
+                if data.is_some() {
+                    return self.fail("K002", "expected `{` after `as data`", "only shapes and choices are read and written", "value Name as data { field: type, }");
+                }
+                let params = if self.sym("(") { self.params(")", &mut None)?.into_iter().map(|p| p.0).collect() } else { Vec::new() };
                 let ret = if self.sym("->") { Some(self.ty()?) } else { None };
                 // unless told otherwise, a value is stored and must match to the bit
                 let life = ["store", "tick", "frame"].into_iter().find(|x| self.kw(x)).unwrap_or("store").to_string();
-                let kept = self.kw("kept");
+                let mut kept = self.kw("kept");
+                let mut places = None;
+                if let (true, T::Int(n)) = (kept, self.t().clone()) {
+                    places = Some(n);
+                    kept = false;
+                    self.i += 1;
+                }
                 let open = self.i;
                 self.need("{", "to open the body of the value")?;
-                let mut v = Value { params, ret, life, kept, reads: Vec::new(), truth: None, same: None, same_said: false };
+                let mut v = Value { params, ret, life, kept, places, reads: Vec::new(), truth: None, same: None, same_said: false };
                 if !self.is("}") && !["reads", "truth", "same"].iter().any(|x| self.is_kw(x)) {
                     // when there is only one way to compute it, the body is written directly
                     self.i = open;
                     v.truth = Some(self.block()?);
                     v.same_said = true;
-                    return Ok(Decl { pos, name, what: What::Value(v) });
+                    return Ok(Decl { pos, name, what: What::Value(v), data: None });
                 }
                 while !self.sym("}") {
                     let p = self.pos();
@@ -461,7 +673,7 @@ impl Parser {
                 if !v.same_said && v.life != "store" {
                     return Err(Fail::new(pos, "K013", format!("`{name}` has no `same`"), "without knowing what counts as the same answer, nothing can be skipped or compared", "write same bits; or same 0.02;"));
                 }
-                Ok(Decl { pos, name, what: What::Value(v) })
+                Ok(Decl { pos, name, what: What::Value(v), data: None })
             }
             "way" => {
                 let value = self.id("a value")?;
@@ -487,7 +699,7 @@ impl Parser {
                 } else {
                     self.need(";", "at the end of a way without a body")?;
                 }
-                Ok(Decl { pos, name, what: What::Way(w) })
+                Ok(Decl { pos, name, what: What::Way(w), data: None })
             }
             "ask" | "fact" => {
                 let name = self.id("a value")?;
@@ -502,7 +714,7 @@ impl Parser {
                     self.need(";", "at the end of the line")?;
                     v.push((n, x));
                 }
-                Ok(Decl { pos, name, what: if word == "ask" { What::Ask(v) } else { What::Fact(v) } })
+                Ok(Decl { pos, name, what: if word == "ask" { What::Ask(v) } else { What::Fact(v) }, data: None })
             }
             "step" => {
                 let name = self.id("a step")?;
@@ -517,22 +729,251 @@ impl Parser {
                     lists[k] = self.names()?.into_iter().map(|x| x.0).collect();
                 }
                 let [r, w] = lists;
-                Ok(Decl { pos, name, what: What::Step(r, w, self.block()?) })
+                Ok(Decl { pos, name, what: What::Step(r, w, self.block()?), data: None })
             }
             "check" => {
                 let name = self.id("a check")?;
-                Ok(Decl { pos, name, what: What::Check(self.block()?) })
+                Ok(Decl { pos, name, what: What::Check(self.block()?), data: None })
             }
             x => {
                 let fix = match x {
                     "fn" | "func" | "def" | "function" | "pub" => "value name(params) -> type { .. }".into(),
-                    "struct" | "class" | "type" | "enum" => "value name { field: type, }".into(),
+                    "struct" | "class" | "type" => "value name { field: type, }".into(),
+                    "enum" => "value Name { One, Two { field: type }, Three(type), }".into(),
                     "let" | "const" | "static" => "value name -> type { expr }".into(),
                     "test" | "assert" | "mod" => "check name { .. must condition; }".into(),
                     _ => near(x, &WORDS.map(String::from)).map_or("use one of the six".into(), |y| format!("change it to `{y}`")),
                 };
                 Err(Fail::new(pos, "K004", format!("`{x}` does not start a declaration"), "the only top-level words are value, way, ask, fact, step, check", fix))
             }
+        }
+    }
+    /// `{ One, Two { field: type }, Three(type), }`
+    fn choice(&mut self, data: &mut Option<InFile>) -> R<Vec<(String, bool, Vec<(String, Ty)>)>> {
+        self.need("{", "to open the choice")?;
+        let mut v = Vec::new();
+        while !self.sym("}") {
+            let name = self.id("an alternative")?;
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.i -= 1;
+                return self.fail("K002", format!("the alternative `{name}` starts with a small letter"), "in a pattern a small name would stand for anything", "start it with a capital letter");
+            }
+            self.key(&name, data)?;
+            let mut fields = Vec::new();
+            let tuple = self.sym("(");
+            if tuple {
+                while !self.sym(")") {
+                    fields.push((fields.len().to_string(), self.ty()?));
+                    if !self.sym(",") {
+                        self.need(")", "at the end of the alternative")?;
+                        break;
+                    }
+                }
+            } else if self.sym("{") {
+                while !self.sym("}") {
+                    let n = self.id("a field")?;
+                    self.key(&format!("{name}.{n}"), data)?;
+                    self.need(":", "after the name")?;
+                    fields.push((n, self.ty()?));
+                    if !self.sym(",") {
+                        self.need("}", "at the end of the alternative")?;
+                        break;
+                    }
+                }
+            }
+            v.push((name, tuple, fields));
+            if !self.sym(",") {
+                self.need("}", "at the end of the choice")?;
+                break;
+            }
+        }
+        Ok(v)
+    }
+    /// `match e { pattern if guard => body, .. }`
+    fn arms(&mut self) -> R<Vec<Arm>> {
+        self.need("{", "to open the arms")?;
+        let bare = std::mem::replace(&mut self.bare, false);
+        let mut v = Vec::new();
+        while !self.sym("}") {
+            let pos = self.pos();
+            let pat = self.pattern()?;
+            let guard = if self.kw("if") { Some(self.expr()?) } else { None };
+            self.need("=>", "after the pattern")?;
+            let at = self.pos();
+            let braced = self.is("{");
+            let one = |kind| Block { stmts: vec![Stmt { pos: at, kind }], last: None };
+            let body = if braced {
+                self.block()?
+            } else if self.kw("return") {
+                one(Do::Return(if self.is(",") || self.is("}") { None } else { Some(self.expr()?) }))
+            } else if self.kw("break") {
+                one(Do::Break)
+            } else if self.kw("continue") {
+                one(Do::Continue)
+            } else {
+                let e = self.expr()?;
+                match self.set() {
+                    Some(op) => one(Do::Set(e, op, self.expr()?)),
+                    None => Block { stmts: Vec::new(), last: Some(Box::new(e)) },
+                }
+            };
+            v.push(Arm { pos, pat, guard, body });
+            if !self.sym(",") && !braced {
+                self.need("}", "at the end of the arms")?;
+                break;
+            }
+        }
+        self.bare = bare;
+        Ok(v)
+    }
+    /// `=`, `+=` and the like
+    fn set(&mut self) -> Option<Option<Op>> {
+        let (_, op) = [("=", None), ("+=", Some(Op::Add)), ("-=", Some(Op::Sub)), ("*=", Some(Op::Mul)), ("/=", Some(Op::Div))].into_iter().find(|(s, _)| self.is(s))?;
+        self.i += 1;
+        Some(op)
+    }
+    /// A pattern that may not match
+    fn pattern(&mut self) -> R<Pat> {
+        self.sym("|");
+        let first = self.one_pattern()?;
+        if !self.is("|") {
+            return Ok(first);
+        }
+        let mut v = vec![first];
+        while self.sym("|") {
+            v.push(self.one_pattern()?);
+        }
+        Ok(Pat::Or(v))
+    }
+    fn patterns(&mut self, end: &str) -> R<Vec<Pat>> {
+        let mut v = Vec::new();
+        while !self.sym(end) {
+            v.push(self.pattern()?);
+            if !self.sym(",") {
+                self.need(end, "at the end of the pattern")?;
+                break;
+            }
+        }
+        Ok(v)
+    }
+    fn one_pattern(&mut self) -> R<Pat> {
+        self.sym("&");
+        let pos = self.pos();
+        if self.sym("(") {
+            let mut v = self.patterns(")")?;
+            return Ok(if v.len() == 1 { v.remove(0) } else { Pat::Tuple(v) });
+        }
+        if self.sym("[") {
+            return Ok(Pat::Tuple(self.patterns("]")?));
+        }
+        if let T::Id(x) = self.t().clone() {
+            let path = matches!(self.ahead(1), T::Sym(":")) && matches!(self.ahead(2), T::Sym(":"));
+            match x.as_str() {
+                "true" | "false" => {
+                    self.i += 1;
+                    return Ok(Pat::Is(Expr { pos, kind: Kind::Bool(x == "true") }));
+                }
+                "None" => {
+                    self.i += 1;
+                    return Ok(Pat::None);
+                }
+                "Some" => {
+                    self.i += 1;
+                    self.need("(", "after Some")?;
+                    let p = self.pattern()?;
+                    self.need(")", "at the end of Some")?;
+                    return Ok(Pat::Some(Box::new(p)));
+                }
+                "Ok" | "Err" if !path => {
+                    self.i += 1;
+                    self.need("(", &format!("after {x}"))?;
+                    let p = self.pattern()?;
+                    self.need(")", &format!("at the end of {x}"))?;
+                    return Ok(Pat::Pick(pos, String::new(), x, vec![("0".into(), p)], false));
+                }
+                "mut" | "ref" => return self.fail("K002", format!("`{x}` cannot be used in a pattern"), "names made by a pattern never change", "copy it inside: var y = x;"),
+                _ if !path && !x.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                    self.i += 1;
+                    return Ok(Pat::Name(x));
+                }
+                _ => {}
+            }
+        }
+        // a name, a number, a string, or a range of numbers
+        let end = |p: &Parser| p.is("..") || p.is("..=");
+        let from = if end(self) { None } else { Some(self.literal()?) };
+        if end(self) {
+            let closed = self.is("..=");
+            self.i += 1;
+            let to = if matches!(self.t(), T::Int(_) | T::Float(..) | T::Id(_)) && !self.is_kw("if") || self.is("-") { Some(self.literal()?) } else { None };
+            return Ok(Pat::Range(from, to, closed));
+        }
+        let from = from.unwrap();
+        let Kind::Pick(ty, name, _) = &from.kind else { return Ok(Pat::Is(from)) };
+        let (ty, name) = (ty.clone(), name.clone());
+        let (mut fields, mut rest) = (Vec::new(), false);
+        if self.sym("(") {
+            while !self.sym(")") {
+                if self.sym("..") {
+                    rest = true;
+                } else {
+                    let p = self.pattern()?;
+                    fields.push((fields.len().to_string(), p));
+                }
+                if !self.sym(",") {
+                    self.need(")", "at the end of the pattern")?;
+                    break;
+                }
+            }
+        } else if self.sym("{") {
+            while !self.sym("}") {
+                if self.sym("..") {
+                    rest = true;
+                } else {
+                    let n = self.id("a field")?;
+                    let p = if self.sym(":") { self.pattern()? } else { Pat::Name(n.clone()) };
+                    fields.push((n, p));
+                }
+                if !self.sym(",") {
+                    self.need("}", "at the end of the pattern")?;
+                    break;
+                }
+            }
+        }
+        Ok(Pat::Pick(pos, ty, name, fields, rest))
+    }
+    /// A number, a string or a name inside a pattern
+    fn literal(&mut self) -> R<Expr> {
+        let pos = self.pos();
+        if self.sym("-") {
+            let e = self.literal()?;
+            return Ok(Expr { pos, kind: match e.kind {
+                Kind::Int(x) => Kind::Int(-x),
+                Kind::Float(x, y) => Kind::Float(-x, -y),
+                _ => Kind::Neg(Box::new(e)),
+            } });
+        }
+        if let T::Id(x) = self.t().clone() {
+            self.i += 1;
+            let mut path = vec![x];
+            while self.is(":") && matches!(self.ahead(1), T::Sym(":")) {
+                self.i += 2;
+                path.push(self.id("this path")?);
+            }
+            return Ok(Expr { pos, kind: self.named(path) });
+        }
+        if !matches!(self.t(), T::Int(_) | T::Float(..) | T::Str(_)) {
+            return self.fail("K002", "expected a pattern", "a pattern is a name, a number, a string, true, false, Some(..), None, Choice::Alternative or a tuple of patterns", "for anything else write `_`");
+        }
+        self.primary()
+    }
+    /// `Colour::Red` is an alternative. Of `std::f32::consts::PI` only the last name counts
+    fn named(&self, mut path: Vec<String>) -> Kind {
+        let name = path.pop().unwrap();
+        let big = |x: &str| x.starts_with(|c: char| c.is_ascii_uppercase());
+        match path.pop() {
+            Some(ty) if big(&ty) && big(&name) => Kind::Pick(ty, name, Fill::None),
+            _ => Kind::Name(name),
         }
     }
     fn block(&mut self) -> R<Block> {
@@ -546,19 +987,17 @@ impl Parser {
             let pos = self.pos();
             let kind = if self.kw("let") || self.is_kw("var") {
                 let mut var = self.kw("var");
-                if self.is_kw("Some") {
-                    self.i += 1;
-                    self.need("(", "after Some")?;
-                    let p = self.pat()?;
-                    self.need(")", "at the end of Some")?;
-                    self.need("=", "after `let Some(..)`")?;
+                let fails = matches!(self.t(), T::Id(x) if ["Some", "None", "Ok", "Err"].contains(&x.as_str())) || matches!(self.t(), T::Id(x) if x.starts_with(|c: char| c.is_ascii_uppercase())) && matches!(self.ahead(1), T::Sym(":")) && matches!(self.ahead(2), T::Sym(":"));
+                if fails {
+                    let p = self.pattern()?;
+                    self.need("=", "after the pattern")?;
                     let e = self.expr()?;
                     if !self.kw("else") {
-                        return self.fail("K002", "`let Some(..)` has no `else`", "it must say what to do when there is no value", "let Some(x) = e else { continue };");
+                        return self.fail("K002", "this `let` has no `else`", "it must say what to do when the pattern does not match", "let Some(x) = e else { continue };");
                     }
                     let b = self.block()?;
                     self.need(";", "at the end of the line")?;
-                    Do::LetSome(p, e, b)
+                    Do::LetElse(p, e, b)
                 } else {
                     var |= self.kw("mut");
                     let p = self.pat()?;
@@ -600,11 +1039,9 @@ impl Parser {
                 Do::Must(e, say)
             } else {
                 // an if or a block at the start of a line ends there
-                let braced = self.is_kw("if") || self.is("{");
+                let braced = self.is_kw("if") || self.is_kw("match") || self.is("{");
                 let e = if braced { self.primary()? } else { self.expr()? };
-                let set = [("=", None), ("+=", Some(Op::Add)), ("-=", Some(Op::Sub)), ("*=", Some(Op::Mul)), ("/=", Some(Op::Div))].into_iter().find(|(s, _)| self.is(s));
-                if let Some((_, op)) = set {
-                    self.i += 1;
+                if let Some(op) = self.set() {
                     let v = self.expr()?;
                     self.need(";", "at the end of the line")?;
                     Do::Set(e, op, v)
@@ -638,6 +1075,8 @@ impl Parser {
         Ok(Pat::Name(self.id("a new value")?))
     }
     fn looped(&mut self) -> R<Loop> {
+        let par = self.is_kw("par") && !matches!(self.ahead(1), T::Id(x) if x == "in");
+        self.i += usize::from(par);
         let mut inout = self.is_kw("mut");
         let pat = self.pat()?;
         if !self.kw("in") {
@@ -656,19 +1095,14 @@ impl Parser {
             Over::List(a)
         };
         self.bare = bare;
-        Ok(Loop { pat, inout, over, body: self.block()? })
+        Ok(Loop { par, pat, inout, over, body: self.block()? })
     }
     fn cond(&mut self) -> R<Cond> {
         let bare = std::mem::replace(&mut self.bare, true);
         let c = if self.kw("let") {
-            if !self.kw("Some") {
-                return self.fail("K002", "only `Some(name)` can follow `if let`", "it is only for taking out a value that may be missing", "if let Some(x) = e { }");
-            }
-            self.need("(", "after Some")?;
-            let p = self.pat()?;
-            self.need(")", "at the end of Some")?;
-            self.need("=", "after Some")?;
-            Cond::Some(p, self.expr()?)
+            let p = self.pattern()?;
+            self.need("=", "after the pattern")?;
+            Cond::Let(p, self.expr()?)
         } else {
             Cond::Yes(self.expr()?)
         };
@@ -818,6 +1252,8 @@ impl Parser {
                 self.i += 1;
                 let t = self.ty()?;
                 e = Expr { pos, kind: Kind::As(Box::new(e), t) };
+            } else if self.sym("?") {
+                e = Expr { pos, kind: Kind::Try(Box::new(e)) };
             } else {
                 return Ok(e);
             }
@@ -884,6 +1320,23 @@ impl Parser {
                     "true" => return k(Kind::Bool(true)),
                     "false" => return k(Kind::Bool(false)),
                     "None" => return k(Kind::None),
+                    "match" => {
+                        let bare = std::mem::replace(&mut self.bare, true);
+                        let e = self.expr()?;
+                        self.bare = bare;
+                        return k(Kind::Match(Box::new(e), self.arms()?));
+                    }
+                    "matches" if self.is("!") && matches!(self.ahead(1), T::Sym("(")) => {
+                        self.i += 2;
+                        let bare = std::mem::replace(&mut self.bare, false);
+                        let e = self.expr()?;
+                        self.need(",", "before the pattern")?;
+                        let p = self.pattern()?;
+                        self.sym(",");
+                        self.need(")", "at the end of matches!")?;
+                        self.bare = bare;
+                        return k(Kind::Is(Box::new(e), Box::new(p)));
+                    }
                     "if" => {
                         let c = self.cond()?;
                         let a = self.block()?;
@@ -902,11 +1355,31 @@ impl Parser {
                     _ => {}
                 }
                 // the names `f32::MAX`, `std::f32::consts::PI`
-                let mut x = x;
+                let mut path = vec![x];
                 while self.is(":") && matches!(self.ahead(1), T::Sym(":")) {
                     self.i += 2;
-                    x = self.id("this path")?;
+                    path.push(self.id("this path")?);
                 }
+                let picked = self.named(path);
+                let x = match picked {
+                    Kind::Pick(ty, name, _) => {
+                        let fill = if self.sym("(") {
+                            Fill::Tuple(self.args()?)
+                        } else if self.is("{") && self.opens() {
+                            self.i += 1;
+                            let (v, base) = self.fields()?;
+                            if base.is_some() {
+                                return Err(Fail::new(pos, "K034", format!("`{ty}::{name}` cannot be filled from another value"), "the other value may hold another alternative", "write every field"));
+                            }
+                            Fill::Named(v)
+                        } else {
+                            Fill::None
+                        };
+                        return k(Kind::Pick(ty, name, fill));
+                    }
+                    Kind::Name(x) => x,
+                    _ => unreachable!(),
+                };
                 if self.is("(") {
                     let g = match x.as_str() {
                         "any" => Some(Gather::Any),
@@ -931,28 +1404,9 @@ impl Parser {
                     self.i += 1;
                     return k(Kind::Call(x, self.args()?, false));
                 }
-                let shape = x.starts_with(|c: char| c.is_ascii_uppercase()) && self.is("{") && (!self.bare || (matches!(self.ahead(1), T::Id(_)) && matches!(self.ahead(2), T::Sym(":" | ","))));
-                if shape {
+                if x.starts_with(|c: char| c.is_ascii_uppercase()) && self.is("{") && self.opens() {
                     self.i += 1;
-                    let bare = std::mem::replace(&mut self.bare, false);
-                    let (mut v, mut base) = (Vec::new(), None);
-                    while !self.sym("}") {
-                        if self.sym("..") {
-                            base = Some(Box::new(self.expr()?));
-                            self.sym(",");
-                            self.need("}", "at the end of the shape")?;
-                            break;
-                        }
-                        let p = self.pos();
-                        let n = self.id("a field")?;
-                        let e = if self.sym(":") { self.expr()? } else { Expr { pos: p, kind: Kind::Name(n.clone()) } };
-                        v.push((n, e));
-                        if !self.sym(",") {
-                            self.need("}", "at the end of the shape")?;
-                            break;
-                        }
-                    }
-                    self.bare = bare;
+                    let (v, base) = self.fields()?;
                     return k(Kind::Shape(x, v, base));
                 }
                 k(Kind::Name(x))
@@ -962,6 +1416,33 @@ impl Parser {
                 self.fail("K002", "expected a value", format!("there is nothing to compute after `{prev}`"), "write a value or a name")
             }
         }
+    }
+    /// Whether the `{` here opens the fields of a shape: not in `if x {`
+    fn opens(&self) -> bool {
+        !self.bare || (matches!(self.ahead(1), T::Id(_)) && matches!(self.ahead(2), T::Sym(":" | ",")))
+    }
+    /// The fields after `{` and what `..` copies the rest from
+    fn fields(&mut self) -> R<(Vec<(String, Expr)>, Option<Box<Expr>>)> {
+        let bare = std::mem::replace(&mut self.bare, false);
+        let (mut v, mut base) = (Vec::new(), None);
+        while !self.sym("}") {
+            if self.sym("..") {
+                base = Some(Box::new(self.expr()?));
+                self.sym(",");
+                self.need("}", "at the end of the shape")?;
+                break;
+            }
+            let p = self.pos();
+            let n = self.id("a field")?;
+            let e = if self.sym(":") { self.expr()? } else { Expr { pos: p, kind: Kind::Name(n.clone()) } };
+            v.push((n, e));
+            if !self.sym(",") {
+                self.need("}", "at the end of the shape")?;
+                break;
+            }
+        }
+        self.bare = bare;
+        Ok((v, base))
     }
 }
 

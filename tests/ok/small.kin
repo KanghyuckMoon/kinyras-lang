@@ -1,0 +1,107 @@
+// integers of fewer bits, and arrays
+value MASK -> u32 { 0x7f }
+value WEIGHTS -> [f32; 4] { [0.1, 0.2, 0.3, -0.4] }
+value STEPS -> [u32; 6] { [for i in 0..6 { u32(shl(1, i)) }] }
+value PRIMES -> [u8; 5] { [2, 3, 5, 7, 11] }
+value Bag { bits: [u32; 2] = [1, 2], mark: u8 = 7, low: i32 = -3, at: [v3; 2], names: [str; 2] = ["a", "b"], }
+value Kind { Flat, Deep { bytes: [u8; 4], more: [int] }, One(u16), }
+
+value hash(x: u32) -> u32 {
+    var h = x;
+    for i in 0..3 { h = bit_xor(h, shr(h, 16)); h *= 0x7feb352d; h += u32(i); }
+    bit_and(h, 0xffffff)
+}
+value bytes(x: u32) -> [u8; 4] { [for i in 0..4 { u8(shr(x, 8 * i)) }] }
+value join(b: [u8; 4]) -> u32 { var r: u32 = 0; for (i, x) in enumerate(b) { r = bit_or(r, shl(u32(x), 8 * i)); } r }
+value added(xs: [f32]) -> f32 { sum(for x in xs { x }) }
+value shift(a: &mut [int; 4], by: int) { let old = a; for i in 0..4 { a[(i + by) % 4] = old[i]; } }
+value to_half(x: f32) -> u16 { let b = u32(bits(x)); u16(bit_or(shr(bit_and(b, 0x80000000), 16), shr(b, 13))) }
+value label(k: Kind) -> int { match k { Kind::Flat => 0, Kind::Deep { bytes, more } => int(bytes[3]) + len(more), Kind::One(1..=9) => 1, Kind::One(x) => int(x) } }
+
+check goes_around {
+    let a: u8 = 250;
+    must a + 10 == 4 && a - 251 == 255 && a * 2 == 244;
+    let b: u16 = 65535;
+    must b + 1 == 0;
+    let c: u32 = 4294967295;
+    must c + 2 == 1 && c * c == 1 && 0 - c == 1;
+    let d: i32 = 2147483647;
+    must d + 1 == -2147483648 && -(d + 1) == d + 1 && abs(-d) == d;
+    must (d + 1) / -1 == d + 1 && (d + 1) % -1 == 0;
+    must hash(12345) == hash(12345) && hash(0) != hash(1);
+}
+check signs {
+    let u: u32 = 4000000000;
+    let i = i32(u);
+    must i < 0 && u > 5 && i == -294967296;
+    must u / 3 == 1333333333 && i / 3 == -98322432 && u % 7 == 3 && i % 7 == -1 && rem_euclid(i, 7) == 6;
+    must max(u, 1) == u && max(i, 1) == 1 && min(u, 1) == 1 && min(i, 1) == i;
+    let a: u8 = 200;
+    must a / 7 == 28 && a > 100 && max(a, 3) == 200 && int(a) == 200 && f32(a) == 200.0 && f64(a) == 200.0;
+    must shr(i, 4) == 250000000 && shr(u, 4) == 250000000 && shl(a, 1) == 144 && shr(a, 3) == 25;
+    must reverse_bits(a) == 19 && trailing_zeros(a) == 3 && trailing_zeros(a - a) == 8 && trailing_zeros(u16(0)) == 16;
+    must reverse_bits(u32(1)) == 2147483648 && reverse_bits(u16(1)) == 32768;
+    must bit_and(u, MASK) == 0 && bit_or(1, a) == 201;
+}
+check converts {
+    must u8(300) == 44 && u8(int(300)) == 44 && i32(4294967295) == -1 && u8(-1) == 255;
+    let x = 300.7;
+    must u8(x) == 255 && u16(x) == 300 && u8(-x) == 0 && i32(-x) == -300 && u32(1e20) == 4294967295 && i32(-1e20) == -2147483648;
+    let nan = 0.0 / (x - x);
+    must u8(nan) == 0 && i32(nan) == 0;
+    must u32(true) == 1 && int(u32(4294967295)) == 4294967295 && f32(u32(4294967295)) == 4294967296.0;
+    must f64(i32(-7)) == f64(-7) && u32(i32(-1)) == 4294967295 && u16(i32(-1)) == 65535 && i32(u8(200)) == 200;
+    must from_bits(1065353216) == 1.0 && from_bits(u32(bits(-0.75))) == -0.75;
+    must to_half(1.0) == u16(shr(bits(1.0), 13));
+}
+check gathers {
+    let xs = [for i in 0..300 { u8(i) }];
+    must len(xs) == 300 && xs[299] == 43 && sum(for x in xs { x }) == u8(44850) && max(for x in xs { x }) == 255 && min(for x in xs { x }) == 0;
+    let ys: [u16] = [1, 2, 65535];
+    must ys[2] == 65535 && ys == [1, 2, 65535];
+    var n: i32 = 5;
+    while n > -5 { n -= 3; }
+    must n == -7;
+    must match n { -10..=-6 => true, _ => false };
+}
+check arrays {
+    must len(WEIGHTS) == 4 && WEIGHTS[3] == -0.4 && added(WEIGHTS[..]) == 0.1 + 0.2 + 0.3 - 0.4;
+    must STEPS[5] == 32 && sum(for s in STEPS { s }) == 63 && last(PRIMES) == 11;
+    var a: [int; 4] = [1, 2, 3, 4];
+    shift(&mut a, 1);
+    must a == [4, 1, 2, 3];
+    let kept = a;
+    for mut x in a { x *= 10; }
+    must a == [40, 10, 20, 30] && kept[0] == 4;
+    a[1] += 5;
+    let i = a[1] - 13;
+    must a[i] == 20 && a[1..3] == [15, 20];
+    must bytes(0x01020304) == [4, 3, 2, 1] && join(bytes(3735928559)) == 3735928559;
+    var grid: [[f32; 4]; 3] = [[0.0; 4]; 3];
+    for y in 0..3 { for x in 0..4 { grid[y][x] = f32(10 * y + x); } }
+    must grid[2][3] == 23.0 && sum(for r in grid { r[1] }) == 33.0;
+    let lists: [[int]; 3] = [for i in 2..5 { [for k in 0..i { k }] }];
+    var more = lists;
+    push(&mut more[0], 9);
+    must len(lists[0]) == 2 && len(more[0]) == 3 && lists[2] == [0, 1, 2, 3];
+    let empty: [[int]; 2] = [[]; 2];
+    must len(empty[1]) == 0;
+    let sums: [f32; 4] = [for (a, b) in zip(WEIGHTS, WEIGHTS) { a + b }];
+    must sums[1] == 0.4;
+}
+check inside {
+    let r = Bag { at: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]] };
+    var s = Bag { mark: 9, ..r };
+    s.at[1].y = 0.5;
+    s.bits[0] = 77;
+    must r.at[1].y == 5.0 && s.at[1] == [4.0, 0.5, 6.0] && r != s && r.low == -3 && r.names[1] == "b";
+    let all = [for i in 0..3 { Bag { mark: u8(i), ..s } }];
+    must all[2].bits[0] == 77 && int(all[2].mark) == 2;
+    let k = Kind::Deep { bytes: [1, 2, 3, 4], more: [5, 6] };
+    must label(k) == 6 && label(Kind::Flat) == 0 && label(Kind::One(4)) == 1 && label(Kind::One(40)) == 40 && k == k && k != Kind::Flat;
+    let o: [u8; 4]? = Some(bytes(1));
+    must o.is_some() && unwrap(o)[0] == 1;
+    let t: (u8, [i32; 2]) = (1, [-1, 2]);
+    must t.1[0] == -1 && t.0 == 1;
+}
+check an_array_beside_a_fill { let a: [u32; 3] = [7; 3]; must a == [7; 3] && a != [8; 3]; }

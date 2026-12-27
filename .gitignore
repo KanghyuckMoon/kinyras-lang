@@ -1,1 +1,5 @@
 target
+/terrain
+/terrain.exe
+/terrain.pdb
+/terrain.rs

@@ -8,6 +8,7 @@ pub enum Type {
     Never,
     Bool,
     Int,
+    Small(Small),
     F32,
     F64,
     V2,
@@ -17,6 +18,54 @@ pub enum Type {
     Opt(Box<Type>),
     Tuple(Vec<Type>),
     Shape(usize),
+    /// `[T; n]`: lies in one piece where it is held, without memory of its own
+    Array(Box<Type>, usize),
+}
+
+/// Integers of fewer bits than `int`. Registers hold them in their own width; in memory each takes 4 bytes, filled up with zeros
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Small {
+    U8,
+    U16,
+    U32,
+    I32,
+}
+
+impl Small {
+    pub const ALL: [Small; 4] = [Small::U8, Small::U16, Small::U32, Small::I32];
+    pub fn name(self) -> &'static str {
+        match self {
+            Small::U8 => "u8",
+            Small::U16 => "u16",
+            Small::U32 => "u32",
+            Small::I32 => "i32",
+        }
+    }
+    pub fn named(n: &str) -> Option<Small> {
+        Small::ALL.into_iter().find(|s| s.name() == n)
+    }
+    /// The smallest and the largest value
+    pub fn ends(self) -> (i64, i64) {
+        match self {
+            Small::U8 => (0, 0xff),
+            Small::U16 => (0, 0xffff),
+            Small::U32 => (0, 0xffff_ffff),
+            Small::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        }
+    }
+    /// Keeps the lowest bits
+    pub fn wrap(self, x: i64) -> i64 {
+        if self == Small::I32 { i64::from(x as i32) } else { x & self.ends().1 }
+    }
+    /// The conversion to this type
+    pub fn math(self) -> Math {
+        match self {
+            Small::U8 => Math::U8,
+            Small::U16 => Math::U16,
+            Small::U32 => Math::U32,
+            Small::I32 => Math::I32,
+        }
+    }
 }
 
 /// A shape: names and types of its fields.
@@ -26,10 +75,45 @@ pub struct Shape {
     pub fields: Vec<(String, Type)>,
     /// Used when the field is not written. Kept as the tree that was read.
     pub defaults: Vec<Option<crate::syntax::Expr>>,
+    /// A choice is a shape whose first field is the number of the alternative. It is named after all alternatives, so that code that
+    /// reads it changes with them. The fields of all alternatives follow, as `Alternative.field`; those not in use are zero
+    pub choice: Vec<Alt>,
+    /// It is written `as data`: files hold it
+    pub form: Option<Form>,
+}
+
+/// How a shape stands in a file
+#[derive(Clone, Debug)]
+pub struct Form {
+    pub open: bool,
+    pub tag: Option<String>,
+    /// The name of each field, and of each alternative
+    pub keys: Vec<String>,
+    pub alts: Vec<String>,
+    /// The fields not written while they are at their default
+    pub omit: Vec<bool>,
+}
+
+/// One alternative of a choice
+#[derive(Clone, Debug)]
+pub struct Alt {
+    pub name: String,
+    /// Its fields are written `(..)`
+    pub tuple: bool,
+    /// Its fields among those of the shape
+    pub fields: std::ops::Range<usize>,
 }
 
 impl Shape {
     /// A shape that holds only the number of an outside thing: `value Head { outside: int, }`
+    /// The name of field `k` of an alternative, without that of the alternative
+    pub fn short(&self, k: usize) -> &str {
+        self.fields[k].0.rsplit('.').next().unwrap()
+    }
+    /// `T!`: the answer or why there is none
+    pub fn tried(&self) -> bool {
+        self.name.ends_with('!')
+    }
     pub fn opaque(&self) -> bool {
         self.fields.len() == 1 && self.fields[0].0 == "outside" && self.fields[0].1 == Type::Int
     }
@@ -62,6 +146,10 @@ pub enum Math {
     Acos,
     Atan,
     Exp,
+    Exp2,
+    Ln1p,
+    Log2,
+    ExpM1,
     Ln,
     Sqrt,
     Abs,
@@ -95,6 +183,12 @@ pub enum Math {
     Shr,
     TrailingZeros,
     ReverseBits,
+    U8,
+    U16,
+    U32,
+    I32,
+    /// The `f32` that has these bits
+    FromBits,
 }
 
 /// Where the expression filling a field came from: written in the text, a default, or copied from `..base`.
@@ -152,6 +246,33 @@ pub enum K {
     /// Starts a random number generator from a seed and a stream
     Rng(Box<E>, Box<E>),
     Rand(Box<E>),
+    /// The value or the text, then the defaults that `serial::given` lists
+    Data(Data, Vec<E>),
+}
+
+/// Between values and the text of a file
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Data {
+    ReadJson,
+    ReadToml,
+    WriteJson,
+    WriteJsonPretty,
+    WriteToml,
+}
+impl Data {
+    pub fn named(n: &str) -> Option<Data> {
+        Some(match n {
+            "read_json" => Data::ReadJson,
+            "read_toml" => Data::ReadToml,
+            "write_json" => Data::WriteJson,
+            "write_json_pretty" => Data::WriteJsonPretty,
+            "write_toml" => Data::WriteToml,
+            _ => return None,
+        })
+    }
+    pub fn reads(self) -> bool {
+        matches!(self, Data::ReadJson | Data::ReadToml)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +289,8 @@ pub enum S {
     Expr(E),
     /// condition, values to show on failure, place, message
     Must(E, Vec<(String, E)>, Pos, Option<String>),
+    /// The place in the text of what follows. Written only for `kin slow`
+    Line(Pos),
 }
 
 #[derive(Clone, Debug)]
@@ -178,7 +301,13 @@ pub struct Func {
     pub ret: Type,
     /// Keeps its answers in the store even when called inside a loop
     pub kept: bool,
+    /// Exported Rust remembers up to this many answers
+    pub places: Option<i64>,
     pub locals: Vec<Local>,
+    /// Loops marked `for par`: the counter and the list being made. Nothing in the body changes anything outside it
+    pub pars: Vec<(Id, Id)>,
+    /// Counters of the loops that could be marked `for par`. Filled only for `kin slow`
+    pub could: Vec<Id>,
     pub body: Option<E>,
 }
 
@@ -186,7 +315,7 @@ impl Type {
     /// Types that can be spread over registers
     pub fn flat(&self) -> bool {
         match self {
-            Type::List(_) | Type::Shape(_) => false,
+            Type::List(_) | Type::Shape(_) | Type::Array(..) => false,
             Type::Opt(t) => t.flat(),
             Type::Tuple(v) => v.iter().all(Type::flat),
             _ => true,
@@ -197,7 +326,7 @@ impl Type {
         match self {
             Type::List(_) => false,
             Type::Shape(i) => shapes[*i].fields.iter().all(|f| f.1.plain(shapes)),
-            Type::Opt(t) => t.plain(shapes),
+            Type::Opt(t) | Type::Array(t, _) => t.plain(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.plain(shapes)),
             _ => true,
         }
@@ -205,7 +334,7 @@ impl Type {
     /// Whether there is an outside thing inside. `deep` is a depth that makes shapes holding themselves end
     pub fn outside(&self, shapes: &[Shape], deep: usize) -> bool {
         match self {
-            Type::List(t) | Type::Opt(t) => t.outside(shapes, deep),
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) => t.outside(shapes, deep),
             Type::Tuple(v) => v.iter().any(|t| t.outside(shapes, deep)),
             Type::Shape(i) => shapes[*i].opaque() || deep < 16 && shapes[*i].fields.iter().any(|f| f.1.outside(shapes, deep + 1)),
             _ => false,
@@ -216,16 +345,30 @@ impl Type {
             Type::Unit | Type::Never => "nothing".into(),
             Type::Bool => "bool".into(),
             Type::Int => "int".into(),
+            Type::Small(s) => s.name().into(),
             Type::F32 => "f32".into(),
             Type::F64 => "f64".into(),
             Type::V2 => "v2".into(),
             Type::V3 => "v3".into(),
             Type::Str => "str".into(),
             Type::List(t) => format!("[{}]", t.say(shapes)),
+            Type::Array(t, n) => format!("[{}; {n}]", t.say(shapes)),
             Type::Opt(t) => format!("{}?", t.say(shapes)),
             Type::Tuple(v) => format!("({})", v.iter().map(|t| t.say(shapes)).collect::<Vec<_>>().join(", ")),
             Type::Shape(i) => shapes[*i].name.clone(),
         }
+    }
+    /// A whole number of any width
+    pub fn whole(&self) -> bool {
+        matches!(self, Type::Int | Type::Small(_))
+    }
+    /// The smallest and the largest value of a whole number
+    pub fn ends(&self) -> (i64, i64) {
+        if let Type::Small(s) = self { s.ends() } else { (i64::MIN, i64::MAX) }
+    }
+    /// The type of the items of a list or an array
+    pub fn item(&self) -> Option<&Type> {
+        if let Type::List(t) | Type::Array(t, _) = self { Some(t) } else { None }
     }
     pub fn parts(&self) -> usize {
         match self {

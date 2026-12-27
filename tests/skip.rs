@@ -74,6 +74,25 @@ fn a_new_field_at_its_default_changes_nothing() {
 }
 
 #[test]
+fn how_a_shape_lies_in_a_file_counts() {
+    let _g = alone();
+    let s: Arc<Store> = Store::memory().into();
+    let t = "value A as data { n: int = 1, m as \"k\": int? omit, }
+value text -> str { \"{\\\"k\\\": 5}\" }
+value a(t: str) -> A! kept { read_json(t) }
+check n_is_one { let Ok(x) = a(text) else { must false; return; }; must x.n == 1; }
+check m_is_five { let Ok(x) = a(text) else { must false; return; }; must x.m == Some(5); }";
+    assert_eq!(ran(t, &s), ["a", "m_is_five", "n_is_one"]);
+    assert_eq!(ran(t, &s), none());
+    for (from, to, fails) in [("as \"k\"", "as \"j\"", 2), ("n: int = 1", "n: int = 2", 1), ("m as \"k\": int? omit", "m: int? omit", 2)] {
+        let (r, bad) = go(&t.replace(from, to), &s, 1, &[]);
+        assert!(r.contains(&"a".into()) && bad.len() == fails, "{to}: {r:?} {bad:?}");
+    }
+    let (_, bad) = go(&t.replace("as data {", "as data open {").replace("as \"k\"", "as \"j\""), &s, 1, &[]);
+    assert!(bad.len() == 1 && bad[0].starts_with("m_is_five"), "{bad:?}");
+}
+
+#[test]
 fn only_the_fields_that_are_read_count() {
     let _g = alone();
     let s: Arc<Store> = Store::memory().into();
@@ -250,4 +269,26 @@ fn a_broken_store_is_no_store() {
     }
     assert!(std::fs::read_dir(&dir).unwrap().count() < 26);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn choices_are_told_apart_when_their_alternatives_change() {
+    let _g = alone();
+    let s: Arc<Store> = Store::memory().into();
+    let base = "
+value Side { Left, Right(int), }
+value sides() -> [Side] { [for i in 0..4 { if i % 2 == 0 { Side::Left } else { Side::Right(i) } }] }
+value score(v: [Side]) -> int { sum(for x in v { match x { Side::Left => 10, Side::Right(n) => n } }) }
+check scored { must score(sides()) == 24; }
+";
+    assert_eq!(ran(base, &s), ["scored", "score", "sides"].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+    assert_eq!(ran(base, &s), none());
+    // the same tags with other meanings may not reuse an answer
+    let swapped = base.replace("Left, Right(int),", "Right(int), Left,");
+    assert!(ran(&swapped, &s).contains(&"score".to_string()));
+    assert_eq!(ran(&swapped, &s), none());
+    assert_eq!(ran(base, &s), none());
+    // only one alternative's number changed
+    let (r, bad) = go(&base.replace("Side::Right(i)", "Side::Right(i + 1)"), &s, 1, &[]);
+    assert!(r.contains(&"score".to_string()) && bad.len() == 1, "{r:?} {bad:?}");
 }

@@ -1,12 +1,12 @@
 //! Loads files, calls values and runs checks.
 use crate::Fail;
 use crate::check::{self, Program};
-use crate::jit::{self, Image, Site, Why};
+use crate::jit::{self, Image, Stop, Why};
 use crate::memo::{self, Memo, Mode};
 use crate::store::{self, Store};
 use crate::rt::{self, Failure, Outside};
 use crate::syntax::{self, Pos};
-use crate::{data, key, tir::Type};
+use crate::{data, key, par, tir::Type};
 use serde_json::Value as J;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -46,7 +46,7 @@ pub fn sources(paths: &[String]) -> Result<Vec<Source>, String> {
 }
 
 /// The line and column of a place, and the text of that line
-fn at(files: &[Source], p: Pos) -> (String, String, usize) {
+pub(crate) fn at(files: &[Source], p: Pos) -> (String, String, usize) {
     let f = &files[p.file as usize];
     let i = (p.at as usize).min(f.text.len());
     let start = f.text[..i].rfind('\n').map_or(0, |k| k + 1);
@@ -61,11 +61,19 @@ pub fn show(files: &[Source], f: &Fail) -> String {
 }
 
 pub fn parse(files: &[Source]) -> Result<Program, String> {
+    parse_with(files, false, false)
+}
+/// For `rust_out::export_plain`
+pub fn parse_plain(files: &[Source]) -> Result<Program, String> {
+    parse(files)?;
+    parse_with(files, true, true)
+}
+fn parse_with(files: &[Source], lines: bool, plain: bool) -> Result<Program, String> {
     let mut all = Vec::new();
     for (i, f) in files.iter().enumerate() {
         all.push((i as u16, syntax::read(i as u16, &f.text).map_err(|e| show(files, &e))?));
     }
-    check::program(&all).map_err(|v| v.iter().map(|e| show(files, e)).collect::<Vec<_>>().join("\n"))
+    check::program(&all, lines, plain).map_err(|v| v.iter().map(|e| show(files, e)).collect::<Vec<_>>().join("\n"))
 }
 
 /// Where the store is. The environment variable `KIN_STORE` is a folder or `off`. Without it, the user's cache folder
@@ -115,12 +123,16 @@ pub fn load(files: Vec<Source>, outside: &[(&str, Outside)]) -> Result<Loaded, S
 }
 /// `version`: the version of the outside values. If they change and the number does not, old answers come back
 pub fn load_with(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mode, version: u128, store: Arc<Store>) -> Result<Loaded, String> {
+    load_as(files, outside, mode, version, store, None)
+}
+/// With `slow`, the machine code also tells where it is
+pub(crate) fn load_as(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mode, version: u128, store: Arc<Store>, slow: Option<&'static crate::slow::Watch>) -> Result<Loaded, String> {
     let t = Instant::now();
-    let program: &'static Program = Box::leak(Box::new(parse(&files)?));
+    let program: &'static Program = Box::leak(Box::new(parse_with(&files, slow.is_some(), false)?));
     let a = t.elapsed();
     let keys = key::keys(program, version);
     let step = if mode == Mode::Off { vec![false; program.funcs.len()] } else { keys.step.clone() };
-    let image: &'static Image = Box::leak(Box::new(jit::build(program, step)));
+    let image: &'static Image = Box::leak(Box::new(jit::build(program, step, slow)));
     let types = |f: &crate::tir::Func| f.params.iter().map(|p| f.locals[p.0].ty.clone()).collect();
     let mut world = rt::World {
         shapes: program.shapes.clone(), outside: vec![None; program.funcs.len()], params: program.funcs.iter().map(types).collect(), rets: program.funcs.iter().map(|f| f.ret.clone()).collect(),
@@ -149,7 +161,7 @@ impl Loaded {
         match f {
             Failure::Told(s) => s.clone(),
             Failure::At(s, a, b) => {
-                let s = unsafe { &*(*s as *const Site) };
+                let s = unsafe { &*(*s as *const Stop) };
                 let (place, line, _) = at(&self.files, s.pos);
                 let what = match s.why {
                     Why::Index => format!("read item {a} of a list of {b}"),
@@ -161,7 +173,7 @@ impl Loaded {
                 format!("{place}\n  {}\n  {what}", line.trim())
             }
             Failure::Must(s, v) => {
-                let s = unsafe { &*(*s as *const Site) };
+                let s = unsafe { &*(*s as *const Stop) };
                 let (place, line, _) = at(&self.files, s.pos);
                 let Why::Must(show, say) = &s.why else { return place };
                 let mut out = format!("{place}\n  {}", line.trim());
@@ -191,7 +203,8 @@ impl Loaded {
         let n = rt::size(&func.ret, &self.program.shapes);
         let (tell, hear) = channel();
         let (done, got) = channel();
-        std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        std::thread::Builder::new().stack_size(rt::STACK).spawn(move || {
+            let _core = par::Core::enter();
             rt::listen(tell.clone());
             let w = rt::world();
             let mut at = Vec::new();
@@ -226,7 +239,7 @@ impl Loaded {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let out = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
-            for _ in 0..std::thread::available_parallelism().map_or(4, usize::from).min(todo.len()) {
+            for _ in 0..par::cores().min(todo.len()) {
                 s.spawn(|| {
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -249,6 +262,10 @@ impl Loaded {
 pub fn report(l: &Loaded, only: &str) -> bool {
     let t = Instant::now();
     let all = l.checks(only);
+    if all.is_empty() && !only.is_empty() {
+        println!("no check has `{only}` in its name");
+        return false;
+    }
     let bad: Vec<_> = all.iter().filter(|o| o.bad.is_some()).collect();
     for o in &bad {
         println!("FAILED {} {}", o.name, o.bad.as_ref().unwrap());
@@ -257,7 +274,7 @@ pub fn report(l: &Loaded, only: &str) -> bool {
         println!("could not write the store: {e}");
     }
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    println!("{} checks, {} passed. read {:.1} ms, prepare {:.1} ms, check {:.1} ms (of which compiling {:.1} ms, {} KB)", all.len(), all.len() - bad.len(), ms(l.took[0]), ms(l.took[1]), ms(t.elapsed()), l.image.took.load(Ordering::Relaxed) as f64 / 1e3, l.image.bytes.load(Ordering::Relaxed) / 1024);
+    println!("{} check{}, {} passed. read {:.1} ms, prepare {:.1} ms, check {:.1} ms (of which compiling {:.1} ms, {} KB)", all.len(), if all.len() == 1 { "" } else { "s" }, all.len() - bad.len(), ms(l.took[0]), ms(l.took[1]), ms(t.elapsed()), l.image.took.load(Ordering::Relaxed) as f64 / 1e3, l.image.bytes.load(Ordering::Relaxed) / 1024);
     if l.memo.mode == Mode::On {
         println!("steps run: {}, skipped as unchanged: {}", l.memo.ran.load(Ordering::Relaxed), l.memo.kept_as_is.load(Ordering::Relaxed));
         // shows what to make lighter for the next run to be faster

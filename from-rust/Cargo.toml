@@ -1,0 +1,23 @@
+[package]
+name = "from-rust"
+version = "0.1.0"
+edition = "2024"
+description = "Turns Rust into Kinyras, and compares the answers of both while the Rust program's own tests run"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "kin-from-rust"
+path = "src/main.rs"
+
+[dependencies]
+kinyras = { path = ".." }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+
+[profile.dev]
+opt-level = 1
+
+# its own: the language does not need these crates
+[workspace]

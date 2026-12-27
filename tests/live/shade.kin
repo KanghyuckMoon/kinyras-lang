@@ -1,0 +1,23 @@
+value World { outside: int, }
+value Lamp { at: v3, strength: f32, on: bool, }
+value lamp(w: World, k: int) -> Lamp? { }
+way lamp.host outside;
+value seen(w: World, from: v3, to: v3) -> (bool, f32) { }
+way seen.host outside;
+value Light { sum: v3, lamps: int, last: Lamp?, }
+
+value fall(d: f32) -> f32 { 1.0 / (d * d) }
+value light(w: World, p: v3, count: int, only: Lamp?) -> Light {
+    var out = Light { sum: [0.0, 0.0, 0.0], lamps: 0, last: only };
+    for k in 0..count {
+        let Some(l) = lamp(w, k) else { continue; };
+        let (free, share) = seen(w, p, l.at);
+        if l.on && free {
+            out.sum = out.sum + (l.at - p) * (fall(length(l.at - p)) * l.strength * share);
+            out.lamps += 1;
+            out.last = Some(l);
+        }
+    }
+    out
+}
+value tint(c: [u8; 4], by: i32) -> ([f32; 4], u16, i32) { ([for x in c { f32(x) / 255.0 }], u16(c[0]) * 256 + u16(c[1]), -by) }

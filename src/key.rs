@@ -3,7 +3,7 @@
 //! A step (`steps`) is a value whose answer is kept in the store. Its key covers its own body and the bodies of every value it calls that is not a step.
 //! A call to another step adds only that step's name: if its code changes but its answer does not, the caller is unchanged.
 use crate::check::Program;
-use crate::tir::{E, From, K, S, Type};
+use crate::tir::{E, From, K, S, Small, Type};
 use std::collections::{BTreeMap, HashMap};
 use serde_json::Value as J;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
@@ -41,7 +41,7 @@ fn calls(e: &E, hot: bool, f: &mut impl FnMut(usize, bool)) {
             S::Return(e) | S::Leave(_, e) => e.iter().for_each(|e| calls(e, hot, f)),
             // the values shown on failure were already called in the condition
             S::Must(e, ..) => calls(e, hot, f),
-            S::Break | S::Continue => {}
+            S::Break | S::Continue | S::Line(_) => {}
         }
     }
     match &e.k {
@@ -58,7 +58,7 @@ fn calls(e: &E, hot: bool, f: &mut impl FnMut(usize, bool)) {
     }
 }
 /// The expressions directly below (not those inside lines)
-fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
+pub fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
     match &e.k {
         K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) | K::None | K::Block(..) => {}
         K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) => f(a),
@@ -70,7 +70,7 @@ fn parts<'a>(e: &'a E, f: &mut impl FnMut(&'a E)) {
             f(a);
             i.iter().chain(j).for_each(|e| f(e));
         }
-        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) => v.iter().for_each(f),
+        K::Math(_, v) | K::Call(_, v) | K::Shape(v, _) | K::Tuple(v) | K::Vec(v) | K::List(v) | K::Data(_, v) => v.iter().for_each(f),
         K::If(a, b, c) => {
             f(a);
             f(b);
@@ -135,7 +135,8 @@ impl Use {
 }
 /// Names that refer to a parameter, or to a path inside it
 type Alias = HashMap<usize, (usize, Vec<usize>)>;
-fn uses(p: &Program) -> Vec<Vec<Use>> {
+/// For each value and each parameter, the fields that are read
+pub fn uses(p: &Program) -> Vec<Vec<Use>> {
     struct G<'a> {
         p: &'a Program,
         got: Vec<Option<Vec<Use>>>,
@@ -219,7 +220,7 @@ fn uses(p: &Program) -> Vec<Vec<Use>> {
                 S::Return(e) | S::Leave(_, e) => e.iter().for_each(|e| self.e(e, k, names, u)),
                 // values to show are only used in failure messages. Failures are not kept in the store
                 S::Must(e, ..) => self.e(e, k, names, u),
-                S::Break | S::Continue => {}
+                S::Break | S::Continue | S::Line(_) => {}
             }
         }
     }
@@ -346,6 +347,13 @@ impl W<'_> {
             K::Copy(a) => self.many(35, &[a], k),
             K::Rng(a, b) => self.many(36, &[a, b], k),
             K::Rand(a) => self.many(37, &[a], k),
+            K::Data(d, v) => {
+                self.o.push(*d as u8);
+                self.each(38, v, k);
+                // files hold every field, under the names of `as data`
+                ty(&e.ty, &self.f.full, &mut self.o);
+                ty(&v[0].ty, &self.f.full, &mut self.o);
+            }
         }
     }
     fn stmts(&mut self, v: &[S], k: &mut dyn FnMut(&mut Self, usize)) {
@@ -358,6 +366,7 @@ impl W<'_> {
                 S::While(a, v) => { self.many(4, &[a], k); self.stmts(v, k); }
                 S::Break => self.o.push(5),
                 S::Continue => self.o.push(6),
+                S::Line(_) => {}
                 S::Return(e) => { self.o.push(7); self.maybe(e.as_ref(), k); }
                 S::Leave(l, e) => { self.o.push(8); self.n(*l); self.maybe(e.as_ref(), k); }
                 S::Expr(e) => self.many(9, &[e], k),
@@ -375,12 +384,14 @@ fn ty(t: &Type, shapes: &[u128], o: &mut Vec<u8>) {
         Type::Never => o.push(b'n'),
         Type::Bool => o.push(b'b'),
         Type::Int => o.push(b'i'),
+        Type::Small(s) => o.push(match s { Small::U8 => b'B', Small::U16 => b'H', Small::U32 => b'U', Small::I32 => b'I' }),
         Type::F32 => o.push(b'f'),
         Type::F64 => o.push(b'd'),
         Type::V2 => o.push(b'2'),
         Type::V3 => o.push(b'3'),
         Type::Str => o.push(b's'),
         Type::List(t) => { o.push(b'['); ty(t, shapes, o); }
+        Type::Array(t, n) => { o.push(b'a'); o.extend((*n as u64).to_le_bytes()); ty(t, shapes, o); }
         Type::Opt(t) => { o.push(b'?'); ty(t, shapes, o); }
         Type::Tuple(v) => { o.push(b'('); v.iter().for_each(|t| ty(t, shapes, o)); o.push(b')'); }
         Type::Shape(i) => { o.push(b'{'); o.extend(shapes[*i].to_le_bytes()); }
@@ -426,6 +437,9 @@ fn forms(p: &Program) -> Forms {
         let default = &default;
         settle(p, move |i, h| {
             let mut o = p.shapes[i].name.clone().into_bytes();
+            if let (true, Some(f)) = (all, &p.shapes[i].form) {
+                o.extend(format!("{f:?}").into_bytes());
+            }
             for (k, d) in default[i].iter().enumerate() {
                 if all || d.is_none() {
                     o.push(0);
@@ -440,11 +454,10 @@ fn forms(p: &Program) -> Forms {
     Forms { shape, full, field: ids, default }
 }
 
-/// `version` is the version of the outside values and of this executable. When it changes, everything is computed again
-pub fn keys(p: &Program, version: u128) -> Keys {
-    let forms = forms(p);
+/// The key of the name and types of every value
+fn ids(p: &Program, forms: &Forms) -> Vec<u128> {
     let names: HashMap<usize, &String> = p.index.iter().map(|(n, k)| (*k, n)).collect();
-    let id: Vec<u128> = p.funcs.iter().enumerate().map(|(k, f)| {
+    p.funcs.iter().enumerate().map(|(k, f)| {
         // `x.truth` and `x` share a function name, so the lookup name is written. A check may have the same name as a value
         // an outside value sees the whole shape
         let shapes = if f.body.is_none() { &forms.full } else { &forms.shape };
@@ -457,11 +470,13 @@ pub fn keys(p: &Program, version: u128) -> Keys {
         o.push(b'>');
         ty(&f.ret, shapes, &mut o);
         xxh3_128(&o)
-    }).collect();
-    // the key of its own body only, and the values it calls
+    }).collect()
+}
+/// The key of the body of every value alone, and the values it calls
+fn bodies(p: &Program, forms: &Forms, id: &[u128]) -> (Vec<u128>, Vec<Vec<usize>>) {
     let mut calls = Vec::new();
     let own: Vec<u128> = p.funcs.iter().enumerate().map(|(k, f)| {
-        let mut w = W { o: Vec::with_capacity(4096), f: &forms };
+        let mut w = W { o: Vec::with_capacity(4096), f: forms };
         w.o.extend(id[k].to_le_bytes());
         for l in &f.locals {
             w.ty(&l.ty);
@@ -480,6 +495,36 @@ pub fn keys(p: &Program, version: u128) -> Keys {
         calls.push(seen);
         xxh3_128(&w.o)
     }).collect();
+    (own, calls)
+}
+
+/// For every value a key of its code and of all code it calls, steps too: equal keys give equal answers to equal arguments.
+/// For a program that keeps answers itself while its sources change (`plug`).
+pub fn whole(p: &Program) -> Vec<u128> {
+    let forms = forms(p);
+    let (own, calls) = bodies(p, &forms, &ids(p, &forms));
+    (0..own.len()).map(|k| {
+        let (mut got, mut todo) = (vec![k], vec![k]);
+        while let Some(c) = todo.pop() {
+            for &c in &calls[c] {
+                if !got.contains(&c) {
+                    got.push(c);
+                    todo.push(c);
+                }
+            }
+        }
+        let mut all: Vec<u128> = got[1..].iter().map(|c| own[*c]).collect();
+        all.sort_unstable();
+        all.insert(0, own[k]);
+        xxh3_128(&all.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>())
+    }).collect()
+}
+
+/// `version` is the version of the outside values and of this executable. When it changes, everything is computed again
+pub fn keys(p: &Program, version: u128) -> Keys {
+    let forms = forms(p);
+    let id = ids(p, &forms);
+    let (own, calls) = bodies(p, &forms, &id);
     let reach = |k: usize, through: &dyn Fn(usize) -> bool| {
         let (mut got, mut todo) = (Vec::new(), calls[k].clone());
         while let Some(c) = todo.pop() {
