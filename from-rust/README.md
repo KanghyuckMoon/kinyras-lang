@@ -68,8 +68,19 @@ A function that uses files or the clock, or calls one that does, becomes an `act
 - The reason of a failure is text and reads the same on every system. It is not the text of Rust's `io::Error`.
 - A path becomes a `str`. Comparing, ordering and `strip_prefix` of paths go by names in Rust and by letters in Kinyras, so an
   item that does it stays. `parent` of `a/..` and an ending after a last dot differ as well.
+- On Windows Rust joins names with `\` and Kinyras with `/`, as on every system. The comparison takes the two for the same.
 - Times become seconds in `f64`. `fs::copy` no longer gives the number of bytes.
 - Open files (`File`, `BufReader`), `read_dir` with its entries, other programs and streams stay.
+
+## Traits and `Arc`
+
+A trait becomes a trait, with an `impl` for every type of the program that has it. Its methods stay values of their own, and `&dyn T`,
+`Box<dyn T>`, `impl T` and `G: T` all become the trait. `impl Into<String>`, `AsRef<Path>` and `impl Display` become text.
+`Arc<T>` stays in fields and is left out elsewhere: there it changes no answer.
+
+- Functions that take or give a trait have no comparison of their own, like those that take a closure.
+- Traits with types, constants or generics of their own stay, and so do those of Rust itself other than the operators of vectors.
+- `std::thread::scope` stays. Write `for par` or `par(a, b)` by hand.
 
 ## Limits
 

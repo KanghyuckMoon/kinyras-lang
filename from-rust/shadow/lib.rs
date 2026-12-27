@@ -90,6 +90,7 @@ impl Val for () { fn to(&self) -> V { V::Unit } }
 impl<T: Val + ?Sized> Val for &T { fn to(&self) -> V { (**self).to() } fn weight(&self) -> usize { (**self).weight() } }
 impl<T: Val + ?Sized> Val for &mut T { fn to(&self) -> V { (**self).to() } fn weight(&self) -> usize { (**self).weight() } }
 impl<T: Val> Val for [T] { fn to(&self) -> V { V::L(self.iter().map(|x| x.to()).collect()) } fn weight(&self) -> usize { 1 + self.len() * self.first().map_or(1, |x| x.weight()) } }
+impl<T: Val + ?Sized> Val for std::sync::Arc<T> { fn to(&self) -> V { (**self).to() } fn weight(&self) -> usize { (**self).weight() } }
 impl<T: Val> Val for Vec<T> { fn to(&self) -> V { self[..].to() } fn weight(&self) -> usize { self[..].weight() } }
 impl<T: Val, const N: usize> Val for [T; N] { fn to(&self) -> V { self[..].to() } fn weight(&self) -> usize { self[..].weight() } }
 impl<T: Val> Val for Option<T> { fn to(&self) -> V { self.as_ref().map_or(V::None, |x| V::Some(Box::new(x.to()))) } fn weight(&self) -> usize { self.as_ref().map_or(1, |x| x.weight()) } }
@@ -100,7 +101,8 @@ impl Kin for () { fn of(v: &V) -> Self {} fn out(&self) -> V { V::Unit } }
 impl Kin for String { fn of(v: &V) -> Self { let V::S(i) = v else { panic!("door") }; i.clone() } fn out(&self) -> V { V::S(self.clone()) } }
 impl Val for char { fn to(&self) -> V { V::S(self.to_string()) } }
 macro_rules! said { ($($t:ty)*) => { $( impl Val for $t { fn to(&self) -> V { V::S(self.to_string()) } } )* } }
-impl Val for std::path::Path { fn to(&self) -> V { V::S(self.to_string_lossy().into_owned()) } }
+// Rust joins names with `\` on Windows, Kinyras with `/` everywhere: the same path
+impl Val for std::path::Path { fn to(&self) -> V { let s = self.to_string_lossy().into_owned(); V::S(if cfg!(windows) { s.replace('\\', "/") } else { s }) } }
 impl Val for std::path::PathBuf { fn to(&self) -> V { self.as_path().to() } }
 impl Val for std::ffi::OsStr { fn to(&self) -> V { V::S(self.to_string_lossy().into_owned()) } }
 impl Val for std::ffi::OsString { fn to(&self) -> V { self.as_os_str().to() } }
@@ -123,6 +125,9 @@ impl<K: Kin + Ord, T: Kin> Kin for BTreeMap<K, T> { fn of(v: &V) -> Self { let v
 impl<K: Kin + Ord> Kin for BTreeSet<K> { fn of(v: &V) -> Self { let v: Vec<K> = Kin::of(v); v.into_iter().collect() } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
 impl<T: Kin> Kin for Vec<T> { fn of(v: &V) -> Self { let V::L(i) = v else { panic!("door") }; i.iter().map(T::of).collect() } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
 impl<T: Kin, const N: usize> Kin for [T; N] { fn of(v: &V) -> Self { let v: Vec<T> = Kin::of(v); v.try_into().ok().expect("door") } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
+impl<T: Kin> Kin for std::sync::Arc<T> { fn of(v: &V) -> Self { T::of(v).into() } fn out(&self) -> V { (**self).out() } }
+impl<T: Kin> Kin for std::sync::Arc<[T]> { fn of(v: &V) -> Self { <Vec<T>>::of(v).into() } fn out(&self) -> V { V::L(self.iter().map(|x| x.out()).collect()) } }
+impl Kin for std::sync::Arc<str> { fn of(v: &V) -> Self { String::of(v).into() } fn out(&self) -> V { V::S(self.to_string()) } }
 impl<T: Kin> Kin for Option<T> { fn of(v: &V) -> Self { match v { V::None => None, V::Some(x) => Some(T::of(x)), _ => panic!("door") } } fn out(&self) -> V { self.as_ref().map_or(V::None, |x| V::Some(Box::new(x.out()))) } }
 macro_rules! tuples { ($(($($t:ident $k:tt)*))*) => { $(
     impl<$($t: Val),*> Val for ($($t,)*) { fn to(&self) -> V { V::L(vec![$(self.$k.to()),*]) } fn weight(&self) -> usize { 0 $(+ self.$k.weight())* } }

@@ -119,7 +119,7 @@ impl Ty {
 
 pub const INTS: &[&str] = &["usize", "u64", "u32", "i32", "i64", "isize", "u8", "u16"];
 const QUEUES: &[&str] = &["VecDeque", "BinaryHeap", "IndexMap"];
-const THREADS: &[&str] = &["Mutex", "RwLock", "Arc", "OnceLock", "LazyLock", "Condvar", "AtomicU64", "AtomicU32", "AtomicUsize", "AtomicBool"];
+const THREADS: &[&str] = &["Mutex", "RwLock", "OnceLock", "LazyLock", "Condvar", "AtomicU64", "AtomicU32", "AtomicUsize", "AtomicBool"];
 const FILES: &[&str] = &["File", "SystemTime", "Command", "Child", "Stdio", "TcpStream", "BufReader", "BufWriter", "DirEntry", "Metadata"];
 const POINTERS: &[&str] = &["Box", "Rc", "RefCell", "Cell", "Cow", "PhantomData"];
 
@@ -143,6 +143,7 @@ pub struct Types<'a> {
     /// Which shapes files can hold
     pub datas: RefCell<HashMap<Id, bool>>,
     pub sigs: RefCell<HashMap<Id, std::rc::Rc<Sig>>>,
+    asks: RefCell<HashMap<(Id, String), std::rc::Rc<Sig>>>,
 }
 
 /// Whether `&mut` is anywhere in a type
@@ -165,7 +166,7 @@ pub fn segments(p: &syn::Path) -> Vec<String> {
 
 impl<'a> Types<'a> {
     pub fn new(w: &'a World) -> Types<'a> {
-        Types { w, vecs: Default::default(), gaps: Default::default(), datas: Default::default(), sigs: Default::default() }
+        Types { w, vecs: Default::default(), gaps: Default::default(), datas: Default::default(), sigs: Default::default(), asks: Default::default() }
     }
 
     /// A struct of `x, y` or `x, y, z`, all `f32`, is a v2 or a v3
@@ -211,8 +212,7 @@ impl<'a> Types<'a> {
                 (_, Some(_)) => Ty::No("arrays of no items or of more than 65,536".into()),
                 _ => Ty::No("arrays whose length is not a plain number".into()),
             },
-            syn::Type::ImplTrait(i) => i.bounds.iter().find_map(|b| self.closure(at, me, b)).unwrap_or(Ty::No("traits".into())),
-            syn::Type::TraitObject(i) => i.bounds.iter().find_map(|b| self.closure(at, me, b)).unwrap_or(Ty::No("traits".into())),
+            syn::Type::ImplTrait(syn::TypeImplTrait { bounds, .. }) | syn::Type::TraitObject(syn::TypeTraitObject { bounds, .. }) => bounds.iter().find_map(|b| self.bound(at, me, b)).unwrap_or(Ty::No("traits".into())),
             syn::Type::Path(p) if p.qself.is_none() => self.path(at, me, &p.path, deep),
             syn::Type::Ptr(_) | syn::Type::BareFn(_) => Ty::No("system calls".into()),
             _ => Ty::No("traits".into()),
@@ -254,6 +254,24 @@ impl<'a> Types<'a> {
             }
             _ => None,
         }
+    }
+    /// What a value with this bound is taken for
+    fn bound(&self, at: &Mod, me: Option<&syn::Type>, b: &syn::TypeParamBound) -> Option<Ty> {
+        if let Some(t) = self.closure(at, me, b) {
+            return Some(t);
+        }
+        let syn::TypeParamBound::Trait(b) = b else { return None };
+        let s = b.path.segments.last()?;
+        if let (true, syn::PathArguments::AngleBracketed(a)) = (["Into", "AsRef"].contains(&s.ident.to_string().as_str()), &s.arguments) {
+            let syn::GenericArgument::Type(t) = a.args.first()? else { return None };
+            return Some(self.ty(at, me, t)).filter(|t| matches!(t, Ty::Str | Ty::Path));
+        }
+        // what can be written is mostly given as text. The checker refuses the calls that give something else
+        if ["Display", "ToString"].contains(&s.ident.to_string().as_str()) {
+            return Some(Ty::Str);
+        }
+        let id = self.w.item(at, &segments(&b.path), |w| matches!(w, What::Trait(_)))?;
+        Some(Ty::Shape(id))
     }
     /// `Fn(A, B) -> C`
     pub fn closure(&self, at: &Mod, me: Option<&syn::Type>, b: &syn::TypeParamBound) -> Option<Ty> {
@@ -298,7 +316,7 @@ impl<'a> Types<'a> {
                 return Ty::Int(i);
             }
         }
-        if let Some(id) = self.w.item(at, &segments(p), |w| matches!(w, What::Struct(_) | What::Enum(_) | What::Alias(_) | What::Other("traits"))) {
+        if let Some(id) = self.w.item(at, &segments(p), |w| matches!(w, What::Struct(_) | What::Enum(_) | What::Alias(_) | What::Trait(_))) {
             let i = &self.w.items[id];
             return match &i.what {
                 What::Alias(a) if a.generics.params.is_empty() => self.deep(&i.at, None, &a.ty, deep + 1),
@@ -315,6 +333,7 @@ impl<'a> Types<'a> {
                 },
                 What::Alias(_) => no("generics"),
                 What::Struct(_) | What::Enum(_) => self.named(id),
+                What::Trait(_) => Ty::Shape(id),
                 _ => no("traits"),
             };
         }
@@ -334,6 +353,9 @@ impl<'a> Types<'a> {
             "HashMap" | "BTreeMap" | "FxHashMap" => Ty::Map(Box::new(arg(0).unwrap_or(Ty::Unknown)), Box::new(arg(1).unwrap_or(Ty::Unknown))),
             "HashSet" | "BTreeSet" | "FxHashSet" => Ty::Set(Box::new(arg(0).unwrap_or(Ty::Unknown))),
             _ if QUEUES.contains(&n.as_str()) => no("queues"),
+            // one value that many hold: the same as a copy of it for each
+            "Arc" => arg(0).unwrap_or(Ty::Unknown),
+            "Box" if matches!(arg(0), Some(Ty::Shape(i)) if matches!(self.w.items[i].what, What::Trait(_))) => arg(0).unwrap(),
             _ if THREADS.contains(&n.as_str()) => no("threads and shared state"),
             "Path" | "PathBuf" => Ty::Path,
             "OsStr" | "OsString" => Ty::Str,
@@ -387,6 +409,19 @@ impl<'a> Types<'a> {
         let g = match &i.what {
             What::Struct(s) => &s.generics,
             What::Enum(s) => &s.generics,
+            What::Trait(t) => {
+                let only = t.items.iter().all(|i| matches!(i, syn::TraitItem::Fn(_)));
+                let above = t.supertraits.iter().all(|b| matches!(b, syn::TypeParamBound::Lifetime(_)) || matches!(b, syn::TypeParamBound::Trait(b) if ["Send", "Sync", "Debug", "Clone", "Copy", "Sized"].contains(&b.path.segments.last().unwrap().ident.to_string().as_str())));
+                if !only || !above || !t.generics.params.is_empty() {
+                    out.insert("traits with types, constants or other traits".into());
+                }
+                for f in self.promises(id) {
+                    let s = self.asked(id, f);
+                    s.params.iter().map(|p| &p.ty).chain([&s.ret]).for_each(|t| self.inside(t, seen, out));
+                    out.extend(s.no);
+                }
+                return;
+            }
             _ => return,
         };
         // what a shape borrows becomes a copy. What it may change somewhere else cannot
@@ -466,6 +501,41 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// The functions that a trait asks for
+    pub fn promises(&self, id: Id) -> Vec<&'a syn::TraitItemFn> {
+        let w: &'a World = self.w;
+        let What::Trait(t) = &w.items[id].what else { return Vec::new() };
+        t.items.iter().filter_map(|i| if let syn::TraitItem::Fn(f) = i { Some(f) } else { None }).collect()
+    }
+    /// How one of them is called
+    pub fn promise(&self, id: Id, name: &str) -> Option<std::rc::Rc<Sig>> {
+        let k = (id, name.to_string());
+        if let Some(s) = self.asks.borrow().get(&k) {
+            return Some(s.clone());
+        }
+        let f = self.promises(id).into_iter().find(|f| f.sig.ident == name)?;
+        let s = std::rc::Rc::new(self.whole(self.asked(id, f)));
+        self.asks.borrow_mut().insert(k, s.clone());
+        Some(s)
+    }
+    /// With the missing features of the types
+    fn whole(&self, mut s: Sig) -> Sig {
+        for t in s.params.iter().map(|p| &p.ty).chain([&s.ret]) {
+            s.no.extend(self.needs(t));
+        }
+        s
+    }
+    fn asked(&self, id: Id, f: &syn::TraitItemFn) -> Sig {
+        let i = &self.w.items[id];
+        let me: syn::Type = syn::parse_str(&i.name).unwrap();
+        let mut s = self.sig_of(&i.at, &f.sig, Some(&me));
+        let own = |t: &syn::Type| quote::ToTokens::to_token_stream(t).to_string().split(' ').any(|w| w == "Self");
+        if f.sig.inputs.iter().any(|a| matches!(a, syn::FnArg::Typed(t) if own(&t.ty))) || matches!(&f.sig.output, syn::ReturnType::Type(_, t) if own(t)) || f.sig.receiver().is_none() {
+            s.no.insert("traits with types, constants or other traits".into());
+        }
+        s
+    }
+
     pub fn sig(&self, id: Id) -> std::rc::Rc<Sig> {
         if let Some(s) = self.sigs.borrow().get(&id) {
             return s.clone();
@@ -476,6 +546,18 @@ impl<'a> Types<'a> {
             What::Method { owner, f, of, .. } => (&f.sig, Some(&**owner), of.as_ref()),
             _ => unreachable!(),
         };
+        let mut s = self.whole(self.sig_of(&i.at, g, me));
+        if matches!(&i.what, What::Method { generic: true, .. }) {
+            s.no.insert("generics".into());
+        }
+        if of.is_some_and(|t| !["Default", "Add", "Sub", "Mul", "Div", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "From", "Rem"].contains(&t.segments.last().unwrap().ident.to_string().as_str()) && self.w.item(&i.at, &segments(t), |w| matches!(w, What::Trait(_))).is_none()) {
+            s.no.insert("traits".into());
+        }
+        let s = std::rc::Rc::new(s);
+        self.sigs.borrow_mut().insert(id, s.clone());
+        s
+    }
+    fn sig_of(&self, at: &Mod, g: &syn::Signature, me: Option<&syn::Type>) -> Sig {
         let mut no = BTreeSet::new();
         // `F: Fn(f32) -> f32` is a parameter of type `any`
         let mut bounds: HashMap<String, Ty> = HashMap::new();
@@ -485,7 +567,7 @@ impl<'a> Types<'a> {
             _ => None,
         });
         for (n, b) in all.chain(more) {
-            if let Some(t) = b.iter().find_map(|b| self.closure(&i.at, me, b)) {
+            if let Some(t) = b.iter().find_map(|b| self.bound(at, me, b)) {
                 bounds.insert(n, t);
             }
         }
@@ -496,12 +578,6 @@ impl<'a> Types<'a> {
                 _ => {}
             }
         }
-        if matches!(&i.what, What::Method { generic: true, .. }) {
-            no.insert("generics".into());
-        }
-        if of.is_some_and(|t| !["Default", "Add", "Sub", "Mul", "Div", "Neg", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "From", "Rem"].contains(&t.segments.last().unwrap().ident.to_string().as_str())) {
-            no.insert("traits".into());
-        }
         if g.unsafety.is_some() || g.abi.is_some() {
             no.insert("system calls".into());
         }
@@ -509,7 +585,7 @@ impl<'a> Types<'a> {
         for a in &g.inputs {
             match a {
                 syn::FnArg::Receiver(r) => {
-                    let ty = me.map_or(Ty::No("traits".into()), |t| self.ty(&i.at, None, t));
+                    let ty = me.map_or(Ty::No("traits".into()), |t| self.ty(at, None, t));
                     let own = r.mutability.is_some() && r.reference.is_none();
                     params.push(Par { pat: if own { syn::parse_quote!(mut self) } else { syn::parse_quote!(self) }, ty, inout: r.mutability.is_some() && r.reference.is_some() });
                 }
@@ -521,7 +597,7 @@ impl<'a> Types<'a> {
                     }
                     let ty = match own {
                         syn::Type::Path(p) if p.path.get_ident().is_some_and(|i| bounds.contains_key(&i.to_string())) => bounds[&p.path.get_ident().unwrap().to_string()].clone(),
-                        t => self.ty(&i.at, me, t),
+                        t => self.ty(at, me, t),
                     };
                     inout &= !matches!(ty, Ty::Fn(..));
                     params.push(Par { pat: (*t.pat).clone(), ty, inout });
@@ -534,17 +610,12 @@ impl<'a> Types<'a> {
                 if matches!(&**t, syn::Type::Reference(r) if r.mutability.is_some()) {
                     no.insert("giving back a place to change".into());
                 }
-                self.ty(&i.at, me, t)
+                self.ty(at, me, t)
             }
         };
-        for t in params.iter().map(|p| &p.ty).chain([&ret]) {
-            no.extend(self.needs(t));
-        }
         if matches!(ret, Ty::Fn(..)) {
             no.insert("closures that are kept".into());
         }
-        let s = std::rc::Rc::new(Sig { params, ret, no });
-        self.sigs.borrow_mut().insert(id, s.clone());
-        s
+        Sig { params, ret, no }
     }
 }

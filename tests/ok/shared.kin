@@ -1,0 +1,43 @@
+// `Arc<T>`: many hold one value without a copy
+value Wave { rate: int, at: [f32], }
+value Clip { name: Arc<str>, wave: Arc<Wave>, loud: f32, }
+value Bank { clips: [Clip], spare: Arc<Wave>?, tables: map<str, Arc<[f32]>>, }
+trait Shape { value area(&self) -> f32; }
+value Box2 { w: f32, h: f32, }
+impl Shape for Box2 { value area(&self) -> f32 { self.w * self.h } }
+value Room { all: [Arc<dyn Shape>], }
+
+value wave(n: int) -> Arc<Wave> { Wave { rate: 48000, at: [for i in 0..n { f32(i) }] } }
+value total(w: &Wave) -> f32 { sum(for x in w.at { x }) }
+value peak(xs: &[f32]) -> f32 { max(0.0, max(for x in xs { x })) }
+value bank(n: int) -> Bank {
+    let w = wave(n);
+    let more = Arc::new([1.0, 5.0, 2.0, 0.5]);
+    var clips: [Clip] = [];
+    for i in 0..3 { push(&mut clips, Clip { name: format!("c{i}"), wave: w, loud: f32(i) }); }
+    Bank { clips, spare: Some(w), tables: map([("a", more), ("b", more)]) }
+}
+check it_is_read_like_the_value {
+    let b = bank(4);
+    must len(b.clips) == 3 && b.clips[1].name == "c1" && b.clips[2].wave.at[3] == 3.0;
+    must total(b.clips[0].wave) == 6.0 && total(&b.clips[0].wave) == 6.0 && len(b.clips[0].wave.at) == 4;
+    must b.clips[0].wave == b.clips[1].wave && b.clips[0].wave == *wave(4) && b.clips[0].wave.rate == 48000;
+    must peak(b.tables["b"]) == 5.0 && b.tables["a"][2] == 2.0 && len(b.tables["a"][1..3]) == 2;
+    if let Some(w) = b.spare { must total(w) == 6.0; } else { must false; }
+    must (match b.spare { Some(w) => w.rate, None => 0 }) == 48000;
+    must sum(for c in b.clips { c.wave.at[1] + f32(len(c.name)) }) == 9.0;
+}
+check it_can_be_given_another {
+    var c = bank(2).clips[0];
+    let old = c.wave;
+    c.wave = wave(5);
+    c.name = "new";
+    must len(c.wave.at) == 5 && len(old.at) == 2 && c.name == "new";
+    var own = clone(c.wave);
+    own.rate = 1;
+    c.wave = own;
+    let (a, b) = par(total(c.wave), total(old));
+    must a == 10.0 && b == 1.0 && c.wave.rate == 1;
+    let r = Room { all: [Box2 { w: 2.0, h: 3.0 }, Box2 { w: 1.0, h: 1.0 }] };
+    must sum(for s in r.all { s.area() }) == 7.0;
+}

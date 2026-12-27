@@ -121,7 +121,7 @@ fn all_the_same(what: &str, toml: &str, code: &str) {
     let w = World::read(&[root.clone()]);
     let ts = Types::new(&w);
     let p = Program::make(&ts, false);
-    let left: Vec<String> = (0..w.items.len()).filter(|i| !p.kept.contains(i)).map(|i| format!("{}: {:?} {:?}", w.items[i].name, p.done[i].gaps, p.out.get(&i))).collect();
+    let left: Vec<String> = (0..w.items.len()).filter(|i| !p.kept.contains(i) && !(matches!(w.items[*i].what, crate::world::What::Impl { .. }) && p.done[*i].gaps.is_empty() && p.done[*i].text.is_empty())).map(|i| format!("{}: {:?} {:?}", w.items[i].name, p.done[i].gaps, p.out.get(&i))).collect();
     assert!(left.is_empty(), "{}", left.join("\n"));
     let on = crate::shadow::write(&ts, &p, &root, &copy, &Default::default());
     let log = dir.join("log");
@@ -167,4 +167,55 @@ fn a_wrong_answer_is_found() {
     std::fs::write(&lib, text.replace("s += x * k;", "s += x * k + 0.001;")).unwrap();
     assert!(run("wrong.log").contains("bad\t"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn a_trait_goes_with_the_shapes_that_have_it() {
+    let w = world("trait", "use std::sync::Arc;\npub trait Ground { fn height(&self, x: f32) -> f32; fn slope(&self, x: f32) -> f32 { self.height(x + 1.0) - self.height(x) } fn sink(&mut self, by: f32); }\npub struct Flat { pub level: f32 }\npub struct Hill { pub top: f32, pub marks: Arc<Vec<f32>> }\nimpl Ground for Flat { fn height(&self, _x: f32) -> f32 { self.level } fn sink(&mut self, by: f32) { self.level -= by; } }\nimpl Ground for Hill { fn height(&self, x: f32) -> f32 { self.top - x * self.marks[0] } fn sink(&mut self, by: f32) { self.top -= by; } }\npub fn known(h: &Hill) -> f32 { h.height(1.0) + h.slope(2.0) }\npub fn mean(g: &dyn Ground, n: usize) -> f32 { let mut s = 0.0; for i in 0..n { s += g.height(i as f32); } s / n as f32 }\npub fn any<G: Ground>(g: &mut G) -> f32 { g.sink(0.5); g.slope(0.0) }\npub fn all(v: &[Box<dyn Ground>]) -> f32 { v.iter().map(|g| g.height(0.0)).sum() }\npub fn both(f: &Flat, top: f32) -> f32 { let h = Hill { top, marks: Arc::new(vec![1.0]) }; mean(f, 3) + mean(&h, 3) }\n");
+    for n in ["Ground", "Flat", "Hill", "known", "mean", "any", "all", "both"] {
+        assert!(text(&w, n).is_some(), "{n}");
+    }
+    assert!(text(&w, "Hill").unwrap().contains("Arc<[f32]>") && text(&w, "known").unwrap().contains("h.slope(2.0)"));
+}
+#[test]
+fn what_becomes_text_is_text() {
+    let w = world("into", "pub fn say(what: impl Into<String>, k: usize) -> String { let w: String = what.into(); format!(\"{w}{k}\") }\npub fn two(a: &str) -> String { say(a, 1) + &say(format!(\"{a}!\"), 2) }\n");
+    assert!(text(&w, "say").is_some() && text(&w, "two").is_some());
+}
+#[test]
+fn traits_and_what_many_hold_give_the_same() {
+    all_the_same("traits", "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\n", r#"use std::sync::Arc;
+pub trait Ground {
+    fn height(&self, x: f32) -> f32;
+    fn slope(&self, x: f32) -> f32 { self.height(x + 1.0) - self.height(x) }
+    fn sink(&mut self, by: f32);
+}
+#[derive(Clone)]
+pub struct Flat { pub level: f32 }
+#[derive(Clone)]
+pub struct Hill { pub top: f32, pub marks: Arc<Vec<f32>>, pub name: Arc<str> }
+impl Ground for Flat {
+    fn height(&self, _x: f32) -> f32 { self.level }
+    fn sink(&mut self, by: f32) { self.level -= by; }
+}
+impl Ground for Hill {
+    fn height(&self, x: f32) -> f32 { self.top - x * self.marks[0] }
+    fn sink(&mut self, by: f32) { self.top -= by; }
+    fn slope(&self, x: f32) -> f32 { x * 0.5 + self.marks[1] }
+}
+fn mean(g: &dyn Ground, n: usize) -> f32 { let mut s = 0.0; for i in 0..n { s += g.height(i as f32) + g.slope(0.5); } s / n as f32 }
+pub fn both(f: &Flat, h: &Hill, n: usize) -> f32 { mean(f, n) * 3.0 + mean(h, n) + f.slope(1.0) + h.slope(3.0) }
+pub fn lower(h: &mut Hill, by: f32) -> usize { h.sink(by); h.name.len() }
+pub fn made(top: f32, marks: &Arc<Vec<f32>>) -> Hill { Hill { top, marks: Arc::clone(marks), name: "hill".into() } }
+fn put(what: impl Into<String>, k: usize) -> String { let w: String = what.into(); format!("{w}{k}") }
+pub fn said(what: &str, k: usize) -> String { put(what, k) + &put(format!("{what}!"), k) }
+#[test]
+fn all() {
+    let m = Arc::new(vec![0.3, 0.7]);
+    let mut h = made(2.0, &m);
+    assert_eq!(lower(&mut h, 0.25), 4);
+    Flat { level: 1.0 }.sink(0.5);
+    assert!(both(&Flat { level: 1.5 }, &h, 5) > 0.0);
+    assert_eq!(said("a", 2), "a2a!2");
+}
+"#);
 }

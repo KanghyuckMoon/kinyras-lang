@@ -16,7 +16,49 @@ pub const SPLIT: &str = "\nconst KIN_SPLIT: () = ();\n";
 /// `kin_note!("text")` becomes a comment
 pub const NOTE: &str = "kin_note!(";
 
-pub fn tidy(text: &str) -> String {
+/// Puts the functions `Shape__method` into `impl Shape`, after the shape
+fn methods(items: Vec<Item>, homes: &HashMap<String, (String, String)>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut of: Vec<(String, Vec<syn::ImplItem>)> = Vec::new();
+    for mut i in items {
+        let id = match &mut i { Item::Fn(f) => &mut f.sig.ident, Item::Const(c) => &mut c.ident, _ => { out.push(i); continue } };
+        let full = id.to_string();
+        let tail = ["__kept", "__few"].into_iter().find(|t| full.ends_with(t)).unwrap_or("");
+        let Some((shape, m)) = homes.get(&full[..full.len() - tail.len()]) else { out.push(i); continue };
+        *id = syn::Ident::new(&format!("{m}{tail}"), id.span());
+        let item = match i {
+            Item::Fn(mut f) => {
+                for a in &mut f.sig.inputs {
+                    let syn::FnArg::Receiver(r) = a else { continue };
+                    let syn::Type::Reference(t) = &*r.ty else { continue };
+                    if t.lifetime.is_none() { *a = if t.mutability.is_some() { syn::parse_quote!(&mut self) } else { syn::parse_quote!(&self) }; }
+                }
+                syn::ImplItem::Fn(syn::ImplItemFn { attrs: f.attrs, vis: f.vis, defaultness: None, sig: f.sig, block: *f.block })
+            }
+            Item::Const(c) => syn::ImplItem::Const(syn::parse2(c.to_token_stream()).expect("a constant is one everywhere")),
+            _ => unreachable!(),
+        };
+        // a function of its own keeps its place, so that an `impl` stands where its first method was
+        match of.iter_mut().find(|x| x.0 == *shape) {
+            Some(x) => x.1.push(item),
+            None => {
+                of.push((shape.clone(), vec![item]));
+                let s = syn::Ident::new(shape, proc_macro2::Span::call_site());
+                out.push(syn::parse_quote!(impl #s {}));
+            }
+        }
+    }
+    for i in &mut out {
+        if let Item::Impl(x) = i {
+            let n = x.self_ty.to_token_stream().to_string();
+            if let Some(k) = of.iter().position(|o| o.0 == n) { x.items = of.swap_remove(k).1; }
+        }
+    }
+    out
+}
+
+/// `homes`: the functions that are methods, with their shape and name
+pub fn tidy(text: &str, homes: &HashMap<String, (String, String)>) -> String {
     let mut file = syn::parse_file(text).unwrap_or_else(|e| panic!("the exported Rust cannot be read: {e}\n{text}"));
     let at = file.items.iter().position(|i| matches!(i, Item::Const(c) if c.ident == "KIN_SPLIT")).expect("the export marks where the program starts");
     let mut notes = Vec::new();
@@ -49,9 +91,12 @@ pub fn tidy(text: &str) -> String {
     // what is written for the shapes of the program goes with the helpers
     let (program, more): (Vec<Item>, Vec<Item>) = program.into_iter().partition(|i| match i {
         Item::Fn(f) => !f.sig.ident.to_string().starts_with("kin_"),
-        i => !matches!(i, Item::Impl(_) | Item::Macro(_)),
+        // the traits of the host stay with the shapes
+        Item::Impl(x) => x.trait_.as_ref().is_some_and(|t| t.1.segments.len() > 1 && !["std", "core", "serde"].iter().any(|n| t.1.segments[0].ident == n)),
+        i => !matches!(i, Item::Macro(_)),
     });
     file.items.extend(more);
+    let program = methods(program, homes);
     let (uses, helpers): (Vec<Item>, Vec<Item>) = file.items.into_iter().partition(|i| matches!(i, Item::Use(_)));
     // helpers that the program needs, and those that these need
     let mut words = HashSet::new();

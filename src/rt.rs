@@ -25,7 +25,7 @@ pub const LIST: usize = 24;
 
 pub fn size(t: &Type, shapes: &[Shape]) -> usize {
     match t {
-        Type::Ref(t) => size(t, shapes),
+        Type::Ref(t) | Type::Arc(t) => size(t, shapes),
         Type::Unit | Type::Never => 0,
         Type::Bool | Type::F32 | Type::Small(_) => 4,
         Type::Int | Type::V2 | Type::F64 => 8,
@@ -369,7 +369,7 @@ pub unsafe fn equal(t: &Type, w: &World, a: *const u8, b: *const u8) -> bool {
             true
         };
         match t {
-            Type::Ref(t) => equal(t, w, a, b),
+            Type::Ref(t) | Type::Arc(t) => equal(t, w, a, b),
             Type::Unit | Type::Never => true,
             Type::Bool => a.read() == b.read(),
             Type::Int => a.cast::<i64>().read_unaligned() == b.cast::<i64>().read_unaligned(),

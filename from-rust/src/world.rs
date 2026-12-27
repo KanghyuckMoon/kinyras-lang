@@ -17,7 +17,10 @@ pub enum What {
     Enum(Box<syn::ItemEnum>),
     Const { ty: Box<syn::Type>, value: Box<syn::Expr>, owner: Option<Box<syn::Type>> },
     Alias(Box<syn::ItemType>),
-    /// Its name is known, but nothing of it can be used: a static, a trait, a macro
+    Trait(Box<syn::ItemTrait>),
+    /// That a type has a trait. Its functions are items of their own
+    Impl { owner: Box<syn::Type>, of: syn::Path },
+    /// Its name is known, but nothing of it can be used: a static
     Other(&'static str),
 }
 
@@ -54,6 +57,8 @@ pub struct World {
     pub scopes: HashMap<Mod, Scope>,
     /// Functions inside `impl`, by the item of the type and the name
     pub methods: HashMap<(Id, String), Vec<Id>>,
+    /// The traits that a type has, and where it says so
+    pub traits: HashMap<Id, Vec<(Id, Id)>>,
     pub crates: BTreeMap<String, PathBuf>,
     /// The macros of every file
     pub rules: Vec<crate::macros::Rules>,
@@ -161,7 +166,7 @@ impl World {
     fn put(&mut self, file: usize, at: &Mod, name: String, span: proc_macro2::Span, what: What) -> Id {
         self.items.push(Item { name: name.clone(), at: at.clone(), file, what, lines: (span.start().line, span.end().line), span, made: false });
         let id = self.items.len() - 1;
-        if !matches!(self.items[id].what, What::Method { .. } | What::Const { owner: Some(_), .. }) {
+        if !matches!(self.items[id].what, What::Method { .. } | What::Impl { .. } | What::Const { owner: Some(_), .. }) {
             self.scopes.entry(at.clone()).or_default().items.entry(name).or_default().push(id);
         }
         id
@@ -192,7 +197,7 @@ impl World {
                     self.put(file, at, x.ident.to_string(), s, What::Other("threads and shared state"));
                 }
                 syn::Item::Trait(x) => {
-                    self.put(file, at, x.ident.to_string(), s, What::Other("traits"));
+                    self.put(file, at, x.ident.to_string(), s, What::Trait(Box::new(x)));
                 }
                 syn::Item::Mod(m) if !is_test(&m.attrs) => {
                     if let Some((_, v)) = m.content {
@@ -204,6 +209,9 @@ impl World {
                 syn::Item::Impl(b) if !is_test(&b.attrs) => {
                     let of = b.trait_.map(|t| t.1);
                     let generic = b.generics.params.iter().any(|p| !matches!(p, syn::GenericParam::Lifetime(_)));
+                    if let Some(of) = of.clone().filter(|_| !generic) {
+                        self.put(file, at, of.segments.last().unwrap().ident.to_string(), s, What::Impl { owner: b.self_ty.clone(), of });
+                    }
                     let output = b.items.iter().find_map(|x| if let syn::ImplItem::Type(t) = x { (t.ident == "Output").then(|| Box::new(t.ty.clone())) } else { None });
                     for x in b.items {
                         let s = x.span();
@@ -273,6 +281,16 @@ impl World {
             }
         }
         self.methods = m;
+        let mut m: HashMap<Id, Vec<(Id, Id)>> = HashMap::new();
+        for (id, i) in self.items.iter().enumerate() {
+            let What::Impl { owner, of } = &i.what else { continue };
+            let syn::Type::Path(p) = &**owner else { continue };
+            let find = |p: &syn::Path, f: fn(&What) -> bool| self.item(&i.at, &p.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>(), f);
+            if let (Some(o), Some(t)) = (find(&p.path, |w| matches!(w, What::Struct(_) | What::Enum(_))), find(of, |w| matches!(w, What::Trait(_)))) {
+                m.entry(o).or_default().push((t, id));
+            }
+        }
+        self.traits = m;
     }
 
     /// What a name means in a module: its own items first, then what it brings in, then crates

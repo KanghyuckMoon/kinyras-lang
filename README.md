@@ -183,7 +183,8 @@ What it costs:
 
 ## What is missing
 
-- Recursion, generics, methods of your own, and modules
+- Recursion, generics, modules, and traits with types of their own or of Rust itself (operators for your shapes, iterators)
+- Locks, atomics and channels. Work goes to all cores with `for par` and `par(a, b)`, and `Arc` shares a value that nobody changes
 - The network, other programs, graphics, windows. Files and the clock are there (`act`), and JSON and TOML text can be read and
   written, also without a known shape. The rest has to come from a host program written in Rust
 - Compute on the GPU by itself. Formulas can be exported to Slang for a shader, but buffers, textures and the start of the work

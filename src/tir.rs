@@ -25,6 +25,8 @@ pub enum Type {
     /// `&T`: the way to something that lies elsewhere. Never `&` of a type that fits in registers. Machine code holds the thing
     /// itself without what its lists hold (`erase`)
     Ref(Box<Type>),
+    /// `Arc<T>`: a value that many hold without a copy. Machine code only sees `T`, since nobody can tell the difference
+    Arc(Box<Type>),
 }
 
 /// Integers of fewer bits than `int`. Registers hold them in their own width; in memory each takes 4 bytes, filled up with zeros
@@ -131,6 +133,9 @@ impl Shape {
 }
 
 pub type Id = usize;
+
+/// The name of the list behind `par(a, b)`. Exported Rust gives each part a thread instead
+pub const SIDES: &str = "par!";
 
 #[derive(Clone, Debug)]
 pub struct Local {
@@ -268,8 +273,10 @@ pub enum K {
     Map(Keyed, Vec<E>),
     /// `&x`
     Lend(Box<E>, Pos),
-    /// What a `&T` leads to
+    /// What a `&T` or an `Arc<T>` leads to
     Deref(Box<E>),
+    /// Puts a value into an `Arc<T>`
+    Share(Box<E>),
 }
 
 /// What is done with a map or a set
@@ -364,7 +371,7 @@ impl Type {
     /// Types that can be spread over registers
     pub fn flat(&self) -> bool {
         match self {
-            Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) | Type::Ref(_) => false,
+            Type::List(_) | Type::Shape(_) | Type::Array(..) | Type::Str | Type::Map(..) | Type::Ref(_) | Type::Arc(_) => false,
             Type::Opt(t) => t.flat(),
             Type::Tuple(v) => v.iter().all(Type::flat),
             _ => true,
@@ -373,7 +380,7 @@ impl Type {
     /// Types with no list, string or map inside, for which copying the bytes is enough
     pub fn plain(&self, shapes: &[Shape]) -> bool {
         match self {
-            Type::List(_) | Type::Str | Type::Map(..) | Type::Ref(_) => false,
+            Type::List(_) | Type::Str | Type::Map(..) | Type::Ref(_) | Type::Arc(_) => false,
             Type::Shape(i) => shapes[*i].fields.iter().all(|f| f.1.plain(shapes)),
             Type::Opt(t) | Type::Array(t, _) => t.plain(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.plain(shapes)),
@@ -384,7 +391,7 @@ impl Type {
     pub fn any(&self, shapes: &[Shape], f: &impl Fn(&Type) -> bool) -> bool {
         fn look(t: &Type, shapes: &[Shape], f: &impl Fn(&Type) -> bool, seen: &mut Vec<usize>) -> bool {
             f(t) || match t {
-                Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => look(t, shapes, f, seen),
+                Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) | Type::Arc(t) => look(t, shapes, f, seen),
                 Type::Tuple(v) => v.iter().any(|t| look(t, shapes, f, seen)),
                 Type::Map(k, v) => look(k, shapes, f, seen) || look(v, shapes, f, seen),
                 Type::Shape(i) if !seen.contains(i) => {
@@ -429,6 +436,7 @@ impl Type {
             Type::Shape(i) => shapes[*i].name.clone(),
             Type::Ref(t) if matches!(**t, Type::Opt(_)) => format!("&({})", t.say(shapes)),
             Type::Ref(t) => format!("&{}", t.say(shapes)),
+            Type::Arc(t) => format!("Arc<{}>", t.say(shapes)),
         }
     }
     /// What a map gives one by one: `(key, value)`, or the key of a set
@@ -440,7 +448,7 @@ impl Type {
     pub fn keyed(&self, shapes: &[Shape]) -> bool {
         match self {
             Type::Bool | Type::Int | Type::Small(_) | Type::Str => true,
-            Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => t.keyed(shapes),
+            Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) | Type::Arc(t) => t.keyed(shapes),
             Type::Tuple(v) => v.iter().all(|t| t.keyed(shapes)),
             Type::Shape(i) => !shapes[*i].opaque() && shapes[*i].fields.iter().all(|f| f.1.keyed(shapes)),
             _ => false,
@@ -522,7 +530,7 @@ fn e_reads(t: &Type) -> bool {
 pub fn erase(shapes: &mut [Shape], funcs: &mut [Func]) {
     fn ty(t: &mut Type) {
         match t {
-            Type::Ref(x) => {
+            Type::Ref(x) | Type::Arc(x) => {
                 *t = std::mem::replace(x, Type::Unit);
                 ty(t);
             }
@@ -536,13 +544,13 @@ pub fn erase(shapes: &mut [Shape], funcs: &mut [Func]) {
         }
     }
     fn ex(e: &mut E) {
-        while let K::Lend(x, _) | K::Deref(x) = &mut e.k {
+        while let K::Lend(x, _) | K::Deref(x) | K::Share(x) = &mut e.k {
             *e = std::mem::replace(x, E::new(Type::Unit, K::None));
         }
         ty(&mut e.ty);
         match &mut e.k {
             K::F(_) | K::D(_) | K::I(_) | K::B(_) | K::S(_) | K::Local(_) | K::None => {}
-            K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) | K::Lend(a, _) | K::Deref(a) => ex(a),
+            K::Field(a, _) | K::Comp(a, _) | K::Neg(a) | K::Not(a) | K::Mut(a) | K::Some(a) | K::IsSome(a) | K::Unwrap(a, _) | K::Len(a) | K::Reverse(a) | K::Copy(a) | K::Rand(a) | K::Lend(a, _) | K::Deref(a) | K::Share(a) => ex(a),
             K::CompAt(a, b, _) | K::At(a, b, _) | K::Key(a, b, _) | K::Bin(_, a, b, _) | K::Fill(a, b) | K::Push(a, b) | K::Append(a, b) | K::Truncate(a, b) | K::SortBy(a, b) | K::Rng(a, b) => {
                 ex(a);
                 ex(b);

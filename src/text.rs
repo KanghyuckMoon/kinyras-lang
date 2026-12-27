@@ -482,7 +482,7 @@ impl fmt::Debug for Show<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let at = |o: usize| unsafe { self.p.add(o).cast::<f32>().read_unaligned() };
         number!(self, x => fmt::Debug::fmt(&x, f), t => match t {
-            Type::Ref(_) => unreachable!("erased before machine code"),
+            Type::Ref(_) | Type::Arc(_) => unreachable!("erased before machine code"),
             Type::Unit | Type::Never => f.write_str("()"),
             Type::F32 => fmt::Debug::fmt(&at(0), f),
             Type::F64 => fmt::Debug::fmt(&unsafe { self.p.cast::<f64>().read_unaligned() }, f),

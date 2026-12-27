@@ -431,6 +431,7 @@ impl Out<'_> {
             Type::Array(..) | Type::V2 | Type::V3 | Type::List(_) | Type::Opt(_) | Type::Shape(_) if self.web.is_some() => self.web_ty(t),
             Type::Tuple(v) if self.web.is_some() && !v.is_empty() => self.web_ty(t),
             Type::Ref(_) => self.no("it borrows"),
+            Type::Arc(_) => self.no("it is shared memory"),
             Type::Unit | Type::Never => "void".into(),
             Type::Bool => "bool".into(),
             Type::Int | Type::Small(Small::I32) => "int".into(),
@@ -973,7 +974,7 @@ impl Out<'_> {
                     _ => self.no("it hands on what `rng` made; use it where it is made"),
                 }
             }
-            K::Lend(..) | K::Deref(_) | K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
+            K::Lend(..) | K::Deref(_) | K::Share(_) | K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
             K::Rng(..) | K::Rand(_) => self.no("it uses `rng`; hand the random numbers in"),
         }
     }

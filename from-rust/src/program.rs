@@ -84,12 +84,12 @@ impl Program {
         let mut p = Program { done, kept: BTreeSet::new(), names: HashMap::new(), out: BTreeMap::new(), acts: HashSet::new() };
         p.acts = acts(&p.done);
         for i in &p.acts {
-            if !matches!(ts.w.items[*i].what, What::Fn(_) | What::Method { .. }) {
+            if !matches!(ts.w.items[*i].what, What::Fn(_) | What::Method { .. } | What::Trait(_) | What::Impl { .. }) {
                 p.done[*i].gaps.push(Gap { language: true, what: "a constant that uses files or the clock".into(), line: ts.w.items[*i].lines.0 });
             }
         }
-        p.kept = (0..n).filter(|i| p.done[*i].gaps.is_empty() && !matches!(ts.w.items[*i].what, What::Alias(_)) && ts.vec_like(*i).is_none()).collect();
-        let shapes: BTreeSet<Id> = p.kept.iter().filter(|i| matches!(ts.w.items[**i].what, What::Struct(_) | What::Enum(_))).copied().collect();
+        p.kept = (0..n).filter(|i| p.done[*i].gaps.is_empty() && !p.done[*i].text.is_empty() && ts.vec_like(*i).is_none()).collect();
+        let shapes: BTreeSet<Id> = p.kept.iter().filter(|i| matches!(ts.w.items[**i].what, What::Struct(_) | What::Enum(_) | What::Trait(_))).copied().collect();
         for i in circles(&p.done, &p.kept) {
             // a shape may hold itself in a list
             if !shapes.contains(&i) {
@@ -151,7 +151,7 @@ impl Program {
                 }
             }
             parts.extend(i.at.iter().rev().take(k).cloned());
-            let shape = matches!(i.what, What::Struct(_) | What::Enum(_));
+            let shape = matches!(i.what, What::Struct(_) | What::Enum(_) | What::Trait(_));
             parts.reverse();
             if shape { parts.iter().map(|p| camel(p)).collect::<String>() } else if matches!(i.what, What::Const { .. }) { parts.join("_").to_uppercase() } else { parts.join("_") }
         };

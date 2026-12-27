@@ -1,4 +1,4 @@
-//! Reads text into a tree. There are only seven top-level words: value, act, way, ask, fact, step, check.
+//! Reads text into a tree. There are only nine top-level words: value, act, trait, impl, way, ask, fact, step, check.
 use crate::Fail;
 
 /// A place in the text: file number and byte offset.
@@ -20,6 +20,8 @@ pub enum Ty {
     Map(Box<Ty>, Option<Box<Ty>>),
     /// `&T`: looks at something that lies elsewhere
     Ref(Box<Ty>),
+    /// `Arc<T>`
+    Arc(Box<Ty>),
 }
 
 impl std::fmt::Display for Ty {
@@ -34,6 +36,7 @@ impl std::fmt::Display for Ty {
             Ty::Map(k, None) => write!(f, "set<{k}>"),
             Ty::Ref(t) if matches!(**t, Ty::Opt(_)) => write!(f, "&({t})"),
             Ty::Ref(t) => write!(f, "&{t}"),
+            Ty::Arc(t) => write!(f, "Arc<{t}>"),
         }
     }
 }
@@ -280,6 +283,41 @@ pub enum What {
     Fact(Vec<(String, Option<Expr>)>),
     Step(Vec<String>, Vec<String>, Block),
     Check(Block),
+    /// Methods, and the path of the Rust trait that it stands for (`crate::traits`)
+    Trait(Vec<Method>, Option<String>),
+    /// `impl Trait for Shape` (the name is that of the shape), or without a trait. The methods are values named `Shape::method`
+    Impl(Option<(String, Pos)>, Vec<Decl>),
+}
+
+/// A method of a trait, not read yet: what `Self` is differs for every shape that has it
+#[derive(Clone, Debug)]
+pub struct Method {
+    pub name: String,
+    pub pos: Pos,
+    /// It is written out, so a shape need not write its own
+    pub body: bool,
+    toks: Vec<(T, u32)>,
+}
+
+impl Method {
+    /// The method of the shape or trait `me`, the types `T!` in it, and the integers of Rust that `int` stands for: the name of the
+    /// parameter, or `->` for the answer
+    pub fn read(&self, me: &str) -> R<(Decl, Vec<Decl>, Vec<(String, String)>)> {
+        let mut p = Parser::new(self.toks.clone(), self.pos.file);
+        p.me = Some(me.into());
+        rename(&mut p.toks, me);
+        let mut d = p.decl()?;
+        d.name = format!("{me}::{}", d.name);
+        Ok((d, p.tries.into_iter().map(|(t, e)| tried(self.pos, t, e)).collect(), p.wide))
+    }
+}
+/// `Self` is `me`
+fn rename(toks: &mut [(T, u32)], me: &str) {
+    for t in toks {
+        if matches!(&t.0, T::Id(x) if x == "Self") {
+            t.0 = T::Id(me.into());
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,7 +338,7 @@ const SYM: &[&str] = &[
 const NAMES: [&str; 8] = ["lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "SCREAMING-KEBAB-CASE"];
 /// The name of the parameter of an act that takes nothing
 pub const UNSEEN: &str = ".";
-const WORDS: [&str; 7] = ["value", "act", "way", "ask", "fact", "step", "check"];
+const WORDS: [&str; 9] = ["value", "act", "trait", "impl", "way", "ask", "fact", "step", "check"];
 
 type R<X> = Result<X, Fail>;
 
@@ -312,6 +350,9 @@ pub struct Parser {
     bare: bool,
     /// The types written as `T!` or `Result<T, E>`: the answer and the reason
     tries: Vec<(Ty, Ty)>,
+    /// The shape whose methods are read, for `self`
+    me: Option<String>,
+    wide: Vec<(String, String)>,
 }
 
 /// The name of the choice that `T!` (when the reason is a string) and `Result<T, E>` stand for
@@ -329,7 +370,7 @@ pub fn tried(pos: Pos, t: Ty, e: Ty) -> Decl {
 }
 
 pub fn read(file: u16, src: &str) -> R<Vec<Decl>> {
-    let mut p = Parser { toks: lex(file, src)?, i: 0, file, bare: false, tries: Vec::new() };
+    let mut p = Parser::new(lex(file, src)?, file);
     let mut out = Vec::new();
     while p.toks[p.i].0 != T::End {
         out.push(p.decl()?);
@@ -461,6 +502,77 @@ fn quoted(s: &str, at: usize) -> std::result::Result<(String, usize), (usize, &'
 }
 
 impl Parser {
+    fn new(toks: Vec<(T, u32)>, file: u16) -> Parser {
+        Parser { toks, i: 0, file, bare: false, tries: Vec::new(), me: None, wide: Vec::new() }
+    }
+    /// The integers of Rust that `int` stands for
+    fn widely(&mut self, name: &str) {
+        if let T::Id(x) = self.t() {
+            if ["usize", "u64"].contains(&x.as_str()) {
+                self.wide.push((name.into(), x.clone()));
+            }
+        }
+    }
+    /// `self`, `&self`, `&mut self`
+    fn own(&mut self) -> R<Option<Param>> {
+        let Some(me) = self.me.clone() else { return Ok(None) };
+        let from = self.i;
+        let and = self.sym("&");
+        let inout = self.kw("mut");
+        if !self.kw("self") || self.is(":") {
+            self.i = from;
+            return Ok(None);
+        }
+        if inout && !and {
+            self.i = from;
+            return self.fail("K002", "`mut self` cannot be used", "a value given to a method never changes for its caller", "&mut self changes the caller's; to change a copy: var x = self;");
+        }
+        Ok(Some(Param { name: "self".into(), ty: Ty::Name(me), inout }))
+    }
+    /// Where the bracket that is open here closes
+    fn closes(&self) -> usize {
+        let mut deep = 0;
+        for (k, t) in self.toks.iter().enumerate().skip(self.i) {
+            match t.0 {
+                T::Sym("(" | "{" | "[") => deep += 1,
+                T::Sym(")" | "}" | "]") => deep -= 1,
+                _ => {}
+            }
+            if deep == 0 {
+                return k;
+            }
+        }
+        self.toks.len() - 1
+    }
+    /// `{ value name(self) -> type; value other(self) -> type { .. } }`
+    fn methods(&mut self) -> R<Vec<Method>> {
+        self.need("{", "to open the trait")?;
+        let mut v = Vec::new();
+        while !self.sym("}") {
+            let (from, pos) = (self.i, self.pos());
+            if !self.is_kw("value") && !self.is_kw("act") {
+                return self.fail("K002", "expected `value` or `act`", "a trait lists what its shapes can do", "value name(self, x: type) -> type;");
+            }
+            self.i += 1;
+            let name = self.id("a method")?;
+            while !self.is(";") && !self.is("{") {
+                if *self.t() == T::End || self.is("}") {
+                    self.need(";", "at the end of the method")?;
+                }
+                self.i = self.closes() + 1;
+            }
+            let body = self.is("{");
+            self.i = if body { self.closes() + 1 } else { self.i + 1 };
+            let mut toks = self.toks[from..self.i.min(self.toks.len())].to_vec();
+            if !body {
+                let at = toks.pop().unwrap().1;
+                toks.extend([(T::Sym("{"), at), (T::Sym("}"), at)]);
+            }
+            toks.push((T::End, toks.last().unwrap().1));
+            v.push(Method { name, pos, body, toks });
+        }
+        Ok(v)
+    }
     fn t(&self) -> &T {
         &self.toks[self.i].0
     }
@@ -554,10 +666,25 @@ impl Parser {
             }
             if one { v.remove(0) } else { Ty::Tuple(v) }
         } else {
+            // `&impl Trait` and `&dyn Trait`: what a trait stands for is always known
+            if (self.is_kw("impl") || self.is_kw("dyn")) && matches!(self.ahead(1), T::Id(_)) {
+                self.i += 1;
+            }
             let n = self.id("a type")?;
             match n.as_str() {
+                "Box" if self.is("<") && matches!(self.ahead(1), T::Id(x) if x == "dyn") => {
+                    self.i += 1;
+                    let t = self.ty()?;
+                    self.need(">", "at the end of the type")?;
+                    t
+                }
                 "V" | "point" | "dir" => Ty::Name("v3".into()),
                 "usize" | "i64" | "u64" => Ty::Name("int".into()),
+                "Arc" if self.sym("<") => {
+                    let t = self.ty()?;
+                    self.need(">", "at the end of the type")?;
+                    Ty::Arc(Box::new(t))
+                }
                 "Option" | "Vec" if self.sym("<") => {
                     let t = self.ty()?;
                     self.need(">", "at the end of the type")?;
@@ -668,6 +795,12 @@ impl Parser {
     }
     fn params(&mut self, end: &str, data: &mut Option<InFile>) -> R<Vec<(Param, Option<Expr>)>> {
         let mut v = Vec::new();
+        if let Some(p) = self.own()? {
+            v.push((p, None));
+            if !self.sym(",") && !self.is(end) {
+                self.need(end, "at the end of the parameters")?;
+            }
+        }
         while !self.sym(end) {
             let mut inout = self.kw("mut");
             let name = self.id("a parameter")?;
@@ -677,6 +810,7 @@ impl Parser {
                 self.i += 2;
                 inout = true;
             }
+            self.widely(&name);
             let ty = self.ty()?;
             let default = if self.sym("=") { Some(self.expr()?) } else { None };
             if self.is_kw("omit") {
@@ -726,7 +860,7 @@ impl Parser {
                     // what takes nothing is computed once and kept, so an act that takes nothing is given a number that nobody sees
                     params.push(Param { name: UNSEEN.into(), ty: Ty::Name("int".into()), inout: false });
                 }
-                let ret = if self.sym("->") { Some(self.ty()?) } else { None };
+                let ret = if self.sym("->") { self.widely("->"); Some(self.ty()?) } else { None };
                 // unless told otherwise, a value is stored and must match to the bit
                 let life = ["store", "tick", "frame"].into_iter().find(|x| self.kw(x)).unwrap_or("store").to_string();
                 let mut kept = self.kw("kept");
@@ -739,8 +873,8 @@ impl Parser {
                 let open = self.i;
                 self.need("{", "to open the body of the value")?;
                 let mut v = Value { act, params, ret, life, kept, places, reads: Vec::new(), truth: None, same: None, same_said: false };
-                if !self.is("}") && !["reads", "truth", "same"].iter().any(|x| self.is_kw(x)) {
-                    // when there is only one way to compute it, the body is written directly
+                if self.me.is_some() && self.is("}") || !self.is("}") && !["reads", "truth", "same"].iter().any(|x| self.is_kw(x)) {
+                    // when there is only one way to compute it, the body is written directly. That of a method may be empty
                     self.i = open;
                     v.truth = Some(self.block()?);
                     v.same_said = true;
@@ -773,6 +907,43 @@ impl Parser {
                     return Err(Fail::new(pos, "K013", format!("`{name}` has no `same`"), "without knowing what counts as the same answer, nothing can be skipped or compared", "write same bits; or same 0.02;"));
                 }
                 Ok(Decl { pos, name, what: What::Value(v), data: None, rust: None })
+            }
+            "trait" => {
+                let name = self.id("a trait")?;
+                let rust = self.data()?.1;
+                Ok(Decl { pos, name, what: What::Trait(self.methods()?, rust), data: None, rust: None })
+            }
+            "impl" => {
+                let mut at = self.pos();
+                let mut name = self.id("a shape")?;
+                let mut of = None;
+                if self.kw("for") {
+                    of = Some((name, at));
+                    at = self.pos();
+                    name = self.id("a shape")?;
+                }
+                if !self.is("{") {
+                    self.need("{", "to open the methods")?;
+                }
+                let to = self.closes();
+                let from = self.i;
+                rename(&mut self.toks[from..to], &name);
+                self.i += 1;
+                self.me = Some(name.clone());
+                let mut v = Vec::new();
+                while !self.sym("}") {
+                    if !self.is_kw("value") && !self.is_kw("act") {
+                        return self.fail("K002", "expected `value` or `act`", "only values and acts belong to a shape", "value name(self, x: type) -> type { .. }");
+                    }
+                    let mut d = self.decl()?;
+                    if !matches!(d.what, What::Value(_)) {
+                        return Err(Fail::new(d.pos, "K002", format!("the shape `{}` is written inside `{name}`", d.name), "only values and acts belong to a shape", "write it outside the impl"));
+                    }
+                    d.name = format!("{name}::{}", d.name);
+                    v.push(d);
+                }
+                self.me = None;
+                Ok(Decl { pos: at, name, what: What::Impl(of, v), data: None, rust: None })
             }
             "way" => {
                 let value = self.id("a value")?;
@@ -844,12 +1015,13 @@ impl Parser {
                 let fix = match x {
                     "fn" | "func" | "def" | "function" | "pub" => "value name(params) -> type { .. }".into(),
                     "struct" | "class" | "type" => "value name { field: type, }".into(),
+                    "interface" | "protocol" => "trait Name { value method(self) -> type; }".into(),
                     "enum" => "value Name { One, Two { field: type }, Three(type), }".into(),
                     "let" | "const" | "static" => "value name -> type { expr }".into(),
                     "test" | "assert" | "mod" => "check name { .. must condition; }".into(),
-                    _ => near(x, &WORDS.map(String::from)).map_or("use one of the six".into(), |y| format!("change it to `{y}`")),
+                    _ => near(x, &WORDS.map(String::from)).map_or("use one of them".into(), |y| format!("change it to `{y}`")),
                 };
-                Err(Fail::new(pos, "K004", format!("`{x}` does not start a declaration"), "the only top-level words are value, act, way, ask, fact, step, check", fix))
+                Err(Fail::new(pos, "K004", format!("`{x}` does not start a declaration"), "the only top-level words are value, act, trait, impl, way, ask, fact, step, check", fix))
             }
         }
     }
@@ -1078,6 +1250,8 @@ impl Parser {
         let big = |x: &str| x.starts_with(|c: char| c.is_ascii_uppercase());
         match path.pop() {
             Some(ty) if big(&ty) && big(&name) => Kind::Pick(ty, name, Fill::None),
+            // a method or a value of a shape, if it has one
+            Some(ty) if big(&ty) => Kind::Name(format!("{ty}::{name}")),
             _ => Kind::Name(name),
         }
     }
@@ -1595,7 +1769,7 @@ impl Parser {
                     let v = if x == "Some" { v } else { v.into_iter().map(bare).collect() };
                     return k(Kind::Call(x, v, false));
                 }
-                if x.starts_with(|c: char| c.is_ascii_uppercase()) && self.is("{") && self.opens() {
+                if x.starts_with(|c: char| c.is_ascii_uppercase()) && !x.contains(':') && self.is("{") && self.opens() {
                     self.i += 1;
                     let (v, base) = self.fields()?;
                     return k(Kind::Shape(x, v, base));
@@ -1657,4 +1831,54 @@ pub fn near(x: &str, all: &[String]) -> Option<String> {
         r[b.len()]
     };
     all.iter().map(|y| (far(x, y), y)).filter(|(k, y)| *k <= 3 && *k * 2 < y.len().max(2)).min().map(|x| x.1.clone())
+}
+
+/// The expressions directly in this one, also those in the lines of its blocks
+pub fn inside<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    fn cond<'a>(c: &'a Cond, f: &mut impl FnMut(&'a Expr)) {
+        let (Cond::Yes(e) | Cond::Let(_, e)) = c;
+        f(e);
+    }
+    fn looped<'a>(l: &'a Loop, f: &mut impl FnMut(&'a Expr)) {
+        match &l.over {
+            Over::Range(a, b, _) => [a, b].into_iter().for_each(&mut *f),
+            Over::List(a) => f(a),
+        }
+        block(&l.body, f);
+    }
+    fn block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
+        for s in &b.stmts {
+            match &s.kind {
+                Do::Let(_, _, _, e) | Do::Must(e, _) | Do::Expr(e) => f(e),
+                Do::LetElse(_, e, b) => { f(e); block(b, f); }
+                Do::Set(a, _, b) => [a, b].into_iter().for_each(&mut *f),
+                Do::For(l) => looped(l, f),
+                Do::While(c, b) => { cond(c, f); block(b, f); }
+                Do::Return(e) => e.iter().for_each(&mut *f),
+                Do::Break | Do::Continue => {}
+            }
+        }
+        b.last.iter().for_each(|e| f(e));
+    }
+    match &e.kind {
+        Kind::Int(_) | Kind::Float(..) | Kind::Bool(_) | Kind::Str(_) | Kind::Name(_) | Kind::None | Kind::Zero => {}
+        Kind::Neg(a) | Kind::Not(a) | Kind::Dot(a, _) | Kind::Is(a, _) | Kind::Mut(a) | Kind::Ref(a) | Kind::Lambda(_, a) | Kind::As(a, _) | Kind::Try(a) => f(a),
+        Kind::Bin(_, a, b) | Kind::OrElse(a, b) | Kind::At(a, b) | Kind::Fill(a, b) => { f(a); f(b); }
+        Kind::Call(_, v, _) | Kind::Tuple(v) | Kind::List(v) | Kind::Pick(_, _, Fill::Tuple(v)) => v.iter().for_each(f),
+        Kind::Slice(a, i, j) => { f(a); i.iter().chain(j).for_each(|e| f(e)); }
+        Kind::Gather(_, l) => looped(l, f),
+        Kind::Shape(_, v, b) => { v.iter().for_each(|x| f(&x.1)); b.iter().for_each(|e| f(e)); }
+        Kind::If(c, a, b) => { cond(c, f); block(a, f); b.iter().for_each(|b| block(b, f)); }
+        Kind::Match(e, v) => {
+            f(e);
+            for a in v {
+                a.guard.iter().for_each(&mut *f);
+                block(&a.body, f);
+            }
+        }
+        Kind::Pick(_, _, Fill::Named(v)) => v.iter().for_each(|x| f(&x.1)),
+        Kind::Pick(_, _, Fill::None) => {}
+        Kind::Block(b) => block(b, f),
+        Kind::Format(_, v) => v.iter().for_each(|x| f(&x.1)),
+    }
 }

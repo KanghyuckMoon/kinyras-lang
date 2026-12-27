@@ -12,7 +12,7 @@ pub unsafe fn to_json(t: &Type, w: &World, p: *const u8) -> J {
         let f = |k: usize| J::from(f64::from(p.cast::<f32>().add(k).read_unaligned()));
         match t {
             Type::Unit | Type::Never => J::Null,
-            Type::Ref(_) => unreachable!("erased before machine code"),
+            Type::Ref(_) | Type::Arc(_) => unreachable!("erased before machine code"),
             Type::Shape(i) if w.shapes[*i].json() => crate::serial::loose(t, w, p),
             Type::Bool => J::Bool(p.read() != 0),
             Type::Int => J::from(p.cast::<i64>().read_unaligned()),
@@ -73,7 +73,7 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
         let num = |j: &J| j.as_f64().map(|x| x as f32).ok_or(format!("{at}: expected a number"));
         match t {
             Type::Unit | Type::Never => {}
-            Type::Ref(_) => unreachable!("erased before machine code"),
+            Type::Ref(_) | Type::Arc(_) => unreachable!("erased before machine code"),
             Type::Shape(i) if w.shapes[*i].json() => crate::serial::loosen(j, t, w, p),
             Type::Bool => p.cast::<u32>().write_unaligned(u32::from(j.as_bool().ok_or(format!("{at}: expected true or false"))?)),
             Type::Int => p.cast::<i64>().write_unaligned(j.as_i64().ok_or(format!("{at}: expected an integer"))?),

@@ -186,7 +186,7 @@ impl<'a> Tx<'a> {
                 if let Some(d) = self.data_shape(id) {
                     return (docs(&s.attrs) + &d, false);
                 }
-                let v: Vec<String> = ts.fields(id).iter().map(|(n, t)| format!("    {}: {},\n", field(n), self.say(t))).collect();
+                let v: Vec<String> = ts.fields(id).iter().zip(&s.fields).map(|((n, t), f)| format!("    {}: {},\n", field(n), self.shared(&f.ty, t))).collect();
                 (format!("{}value {} {{\n{}}}\n", docs(&s.attrs), name_of(id), v.concat()), false)
             }
             What::Enum(e) => {
@@ -198,7 +198,7 @@ impl<'a> Tx<'a> {
                 for v in &e.variants {
                     let ty = |f: &syn::Field, s: &mut Self| {
                         let t = s.ts.ty(&s.at, None, &f.ty);
-                        s.say(&t)
+                        s.shared(&f.ty, &t)
                     };
                     o += &format!("    {}", v.ident);
                     match &v.fields {
@@ -210,6 +210,26 @@ impl<'a> Tx<'a> {
                 }
                 (o + "}\n", false)
             }
+            What::Trait(t) => {
+                self.shape_gaps(id, t.ident.span());
+                let mut o = format!("{}trait {} {{\n", docs(&t.attrs), name_of(id));
+                for f in ts.promises(id) {
+                    let n = f.sig.ident.to_string();
+                    if taken(&n) {
+                        self.own("a method with the name of something built in", f.sig.ident.span());
+                    }
+                    self.me = syn::parse_str(&i.name).ok();
+                    let sig = ts.promise(id, &n).unwrap();
+                    self.scope.push(HashMap::new());
+                    match &f.default {
+                        Some(b) => o += &self.value(&n, &sig, &f.attrs, b),
+                        None => o += &format!("{};\n", self.head(&n, &sig)),
+                    }
+                    self.scope.pop();
+                }
+                (o + "}\n", false)
+            }
+            What::Impl { owner, of } => (self.tie(owner, of).unwrap_or_default(), false),
             What::Alias(_) => (String::new(), false),
             What::Other(w) => {
                 self.gaps.push(Gap { language: true, what: w.to_string(), line: i.lines.0 });
@@ -231,10 +251,53 @@ impl<'a> Tx<'a> {
         let mut c = Calls(HashSet::new());
         syn::visit::Visit::visit_block(&mut c, body);
         self.taken.extend(c.0);
+        let open = sig.params.iter().any(|p| matches!(p.ty, Ty::Fn(..))) || {
+            // which shape it was is not known to a comparison
+            let mut all = BTreeSet::new();
+            sig.params.iter().map(|p| &p.ty).chain([&sig.ret]).for_each(|t| self.ts.shapes(t, &mut all));
+            all.iter().any(|i| matches!(self.ts.w.items[*i].what, What::Trait(_)))
+        };
         let text = self.lines[self.ts.w.items[id].lines.0 - 1..self.ts.w.items[id].lines.1.min(self.lines.len())].join("\n");
         if text.contains("f64") && !text.contains("f32") && !sig.params.iter().map(|p| &p.ty).chain([&sig.ret]).any(|t| matches!(t, Ty::F32 | Ty::Vec(..))) {
             self.f64s = true;
         }
+        (self.value(&name_of(id), &sig, attrs, body), open)
+    }
+    /// The first line of a method that has no body
+    fn head(&mut self, name: &str, sig: &Sig) -> String {
+        let p: Vec<String> = sig.params.iter().enumerate().map(|(k, p)| {
+            let lend = if p.inout { "&mut " } else { "" };
+            if k == 0 { return format!("{lend}self") }
+            format!("p{k}_: {lend}{}", self.say(&p.ty))
+        }).collect();
+        format!("value {name}({}){}", p.join(", "), if sig.ret == Ty::Unit { String::new() } else { format!(" -> {}", self.say(&sig.ret)) })
+    }
+    /// `impl` of a trait for a shape: every method is the value that the shape's own function became
+    fn tie(&mut self, owner: &syn::Type, of: &syn::Path) -> Option<String> {
+        let (ts, s) = (self.ts, of.span());
+        let Some(t) = ts.w.item(&self.at, &crate::types::segments(of), |w| matches!(w, What::Trait(_))) else {
+            return None;
+        };
+        let Ty::Shape(o) = ts.ty(&self.at, None, owner) else {
+            self.gap("traits for what is no shape", s);
+            return None;
+        };
+        self.uses.extend([t, o]);
+        let mut r = format!("impl {} for {} {{\n", name_of(t), name_of(o));
+        for f in ts.promises(t) {
+            let n = f.sig.ident.to_string();
+            let own = ts.w.methods.get(&(o, n.clone())).and_then(|v| v.iter().find(|m| matches!(&ts.w.items[**m].what, What::Method { of: Some(x), .. } if ts.w.item(&ts.w.items[**m].at, &crate::types::segments(x), |w| matches!(w, What::Trait(_))) == Some(t))).copied());
+            // the trait's own body is used
+            let Some(m) = own else { continue };
+            self.uses.insert(m);
+            let sig = ts.sig(m);
+            let given: Vec<String> = sig.params.iter().enumerate().map(|(k, p)| format!("{}{}", if p.inout { "&mut " } else { "" }, if k == 0 { "self".into() } else { format!("p{k}_") })).collect();
+            r += &format!("{} {{ {}({}){} }}\n", self.head(&n, &sig), name_of(m), given.join(", "), if sig.ret == Ty::Unit { ";" } else { "" });
+        }
+        Some(r + "}\n")
+    }
+    fn value(&mut self, name: &str, sig: &Sig, attrs: &[syn::Attribute], body: &syn::Block) -> String {
+        let method = name.starts_with(|c: char| c.is_alphabetic());
         self.ret = sig.ret.clone();
         let mut start = Vec::new();
         let mut params = Vec::new();
@@ -244,7 +307,7 @@ impl<'a> Tx<'a> {
             match strip(&p.pat) {
                 syn::Pat::Ident(n) if n.subpat.is_none() => {
                     let k = self.name(&n.ident, p.ty.clone());
-                    params.push(format!("{k}: {lend}{t}"));
+                    params.push(if method && k == "self" { format!("{lend}self") } else { format!("{k}: {lend}{t}") });
                     if n.mutability.is_some() && !matches!(p.ty, Ty::Fn(..)) && !p.inout {
                         start.push(format!("var {k} = {k};"));
                     }
@@ -261,8 +324,7 @@ impl<'a> Tx<'a> {
         let b = self.block_with(body, Some(&ret), start).0;
         let b = if b == "{\n\n}" { "{ return; }".into() } else { b };
         let ret = if ret == Ty::Unit { String::new() } else { format!("-> {} ", self.say(&ret)) };
-        let open = sig.params.iter().any(|p| matches!(p.ty, Ty::Fn(..)));
-        (format!("{}value {}({}) {ret}{b}\n", docs(attrs), name_of(id), params.join(", ")), open)
+        format!("{}value {name}({}) {ret}{b}\n", docs(attrs), params.join(", "))
     }
 
     // ---- notes ----
@@ -285,6 +347,11 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// The type of a field. `Arc` changes no answer, but without it every holder has a copy
+    fn shared(&mut self, r: &syn::Type, t: &Ty) -> String {
+        let s = self.say(t);
+        if matches!(r, syn::Type::Path(p) if p.path.segments.last().unwrap().ident == "Arc") && !matches!(t, Ty::Path) { format!("Arc<{s}>") } else { s }
+    }
     /// A type in Kinyras
     pub fn say(&mut self, t: &Ty) -> String {
         match t {
@@ -2166,6 +2233,7 @@ impl<'a> Tx<'a> {
                 self.apply_path(p, v)
             }
             ("i8" | "i16", _) => self.gap("integers of 8, 16 and 128 bits with a sign", c.span()),
+            ("Arc", "new" | "clone" | "from") | ("Box", "new") if args.len() == 1 => self.e(args[0], want),
             ("Box" | "Rc" | "RefCell" | "Cell" | "Cow", _) => self.gap("Box, Rc, Cell", c.span()),
             ("HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap", _) => self.gap("maps", c.span()),
             ("Arc" | "Mutex" | "RwLock" | "thread" | "AtomicUsize" | "AtomicU64" | "AtomicU32" | "AtomicBool", _) => self.gap("threads and shared state", c.span()),
@@ -2263,6 +2331,17 @@ impl<'a> Tx<'a> {
                     v.extend(g.params[1..].iter().zip(&m.args).map(|(p, e)| self.arg(e, &p.ty, p.inout)));
                     return X::new(format!("{}({})", name_of(f), v.join(", ")), g.ret.clone());
                 }
+            }
+        }
+        // one that a trait asks for, or gives to all that have it
+        if let Ty::Shape(id) = a.t {
+            let of = if matches!(self.ts.w.items[id].what, What::Trait(_)) { vec![(id, id)] } else { self.ts.w.traits.get(&id).cloned().unwrap_or_default() };
+            for (t, tie) in of {
+                let Some(g) = self.ts.promise(t, &n).filter(|g| g.params.len() == m.args.len() + 1) else { continue };
+                self.uses.extend([t, tie]);
+                let r = if g.params[0].inout { self.arg(&m.receiver, &a.t, true).trim_start_matches("&mut ").to_string() } else { a.at(ATOM) };
+                let v: Vec<String> = g.params[1..].iter().zip(&m.args).map(|(p, e)| self.arg(e, &p.ty, p.inout)).collect();
+                return X::new(format!("{r}.{n}({})", v.join(", ")), g.ret.clone());
             }
         }
         crate::method::method(self, m, a, want)

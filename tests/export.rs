@@ -305,6 +305,9 @@ fn plain_rust_gives_the_same_answers_and_reads_well() {
     plain("words", &["tests/ok/text.kin", "tests/ok/map.kin", "tests/ok/error.kin"], "");
     let borrow = plain("borrow", &["tests/ok/borrow.kin"], "");
     let order = plain("order", &[], ORDER);
+    plain("trait", &["tests/ok/trait.kin"], "");
+    plain("sides", &["tests/ok/sides.kin"], "");
+    plain("shared", &["tests/ok/shared.kin"], "");
     for (text, part) in [
         (&terrain, "/// Material slides down wherever the slope is steeper than `talus`\npub fn eroded("),
         (&terrain, "pub const SIZE: i64 = 256;"),

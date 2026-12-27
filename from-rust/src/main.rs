@@ -31,6 +31,10 @@ kin-from-rust known <root> <file> <case> <dir>...   which causes of `case` in a 
 /// Lines that are neither blank nor a comment
 fn code(w: &world::World, id: Id) -> usize {
     let i = &w.items[id];
+    // its lines are those of its functions
+    if matches!(i.what, world::What::Impl { .. }) {
+        return 0;
+    }
     w.files[i.file].text.lines().skip(i.lines.0 - 1).take(i.lines.1 - i.lines.0 + 1).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).count()
 }
 
@@ -74,6 +78,9 @@ fn write(w: &world::World, dir: &Path, out: &Path) {
         if p.kept.contains(&id) {
             moved += n;
             let _ = write!(kin, "// {}\n{}\n", w.place(dir, id), p.text(id));
+            continue;
+        }
+        if n == 0 {
             continue;
         }
         let at = cause(&ts, &p, id);

@@ -1,0 +1,95 @@
+// trait and impl: which shape it is may be known here or only while it runs
+trait Ground {
+    value height(self, x: f32, z: f32) -> f32;
+    value slope(&self, x: f32, z: f32) -> f32 { (height(self, x + 0.5, z) - self.height(x, z)) / 0.5 }
+    value settle(&mut self, by: f32) { }
+    value name() -> str { "ground" }
+    value twice(self) -> Self { self }
+    value first(&self) -> f32? { None }
+}
+value Flat { level: f32, }
+value Hill { top: f32, wide: f32, marks: [f32], }
+value Steps { One { at: f32 }, None_, }
+
+impl Ground for Flat {
+    value height(self, x: f32, z: f32) -> f32 { self.level }
+    value settle(&mut self, by: f32) { self.level -= by; }
+    value name() -> str { "flat" }
+}
+impl Ground for Hill {
+    value height(self, x: f32, z: f32) -> f32 { self.top * exp(-(x * x + z * z) / (self.wide * self.wide)) }
+    value settle(&mut self, by: f32) { self.top *= 1.0 - by; push(&mut self.marks, by); }
+    value twice(self) -> Self { Self { top: self.top * 2.0, ..self } }
+    value first(&self) -> f32? { first(for m in self.marks { m }) }
+}
+impl Ground for Steps {
+    value height(self, x: f32, z: f32) -> f32 { match self { Self::One { at } => if x > at { 1.0 } else { 0.0 }, Steps::None_ => 0.0 } }
+}
+impl Hill {
+    value START -> f32 { 3.0 * 0.5 }
+    value LOW -> f32 { 0.25 }
+    value new(wide: f32) -> Self { Hill { top: Self::START, wide, marks: [] } }
+    value count(self) -> int { len(self.marks) }
+    value widen(&mut self, by: f32) -> f32 { self.wide += by; self.wide }
+    value len(self) -> int { 77 }
+}
+
+// takes the shape itself where it is known, and any of them where it is not
+value mean(g: &impl Ground, n: int) -> f32 {
+    var s = 0.0;
+    for i in 0..n { for k in 0..n { s += height(g, f32(i) * 0.1, f32(k) * 0.1); } }
+    for i in 0..n { s += g.slope(f32(i), 0.0) * 0.001; }
+    s / f32(n * n)
+}
+value settle_all(v: &mut [Ground], by: f32) { for mut g in v { g.settle(by); } }
+value settle_long(g: &mut Ground, n: int) -> f32 { var s = 0.0; for i in 0..n { g.settle(0.125); s += mean(g, 2); if i > 100 { s += 1.0; } if i > 200 { s += 2.0; } if i > 300 { s += 2.0; } } s }
+value pick(n: int) -> Ground { if n == 0 { Flat { level: 2.0 } } else if n == 1 { Hill::new(2.0) } else { Steps::One { at: 0.05 } } }
+value picked(n: int) -> Box<dyn Ground> { match n { 0 => Flat { level: 2.0 }, 1 => Hill::new(2.0), _ => Steps::None_ } }
+value highest(v: [Ground]) -> Ground { var best = v[0]; for g in v { if g.height(0.0, 0.0) > best.height(0.0, 0.0) { best = g; } } best }
+value keep(g: Ground) -> [Ground] { let one = g; [one, g, Flat { level: 9.0 }] }
+value World { ground: Ground, spare: Ground?, more: map<str, Ground>, }
+value lowest(w: &World) -> f32 { min(w.ground.height(0.0, 0.0), match w.spare { Some(g) => g.height(0.0, 0.0), None => 100.0 }) }
+
+check known {
+    let flat = Flat { level: 2.0 };
+    must flat.height(1.0, 1.0) == 2.0 && height(flat, 0.0, 0.0) == 2.0 && Flat::height(flat, 0.0, 0.0) == 2.0;
+    must flat.slope(1.0, 1.0) == 0.0;
+    must Flat::name() == "flat" && Hill::name() == "ground";
+    var h = Hill::new(2.0);
+    must h.top == 1.5 && h.count() == 0 && Hill::LOW == 0.25 && h.len() == 77 && len(h.marks) == 0;
+    h.settle(0.5);
+    settle(&mut h, 0.5);
+    must h.top == 0.375 && h.count() == 2 && h.first() == Some(0.5);
+    must h.widen(1.0) == 3.0 && h.wide == 3.0;
+    must h.twice().twice().twice().twice().twice().twice().twice().twice().twice().twice().top == 384.0;
+    must mean(flat, 4) == 2.0;
+    var f = flat;
+    must settle_long(&mut f, 4) == 2.0 * 4.0 - 1.25 && f.level == 1.5;
+}
+check unknown {
+    var v: [Ground] = [Flat { level: 1.0 }, Hill::new(3.0), Steps::One { at: 0.05 }];
+    settle_all(&mut v, 0.25);
+    must v[0] == Flat { level: 0.75 };
+    must v[1].height(0.0, 0.0) == 1.125 && v[1].first() == Some(0.25) && v[0].first() == None;
+    must match v[1] { Ground::Hill(h) => h.count() == 1, _ => false };
+    must highest(v).height(0.0, 0.0) == 1.125;
+    for n in 0..3 {
+        let g = pick(n);
+        let own = match g { Ground::Flat(f) => mean(f, 5), Ground::Hill(h) => mean(h, 5), Ground::Steps(s) => mean(s, 5) };
+        must mean(g, 5) == own;
+        must mean(&g, 5) == own;
+    }
+    must picked(2).height(5.0, 5.0) == 0.0 && picked(1).twice().height(0.0, 0.0) == 3.0;
+    var g = pick(1);
+    must settle_long(&mut g, 2) > 0.0;
+    must match g { Ground::Hill(h) => len(h.marks) == 2, _ => false };
+    let k = keep(Hill::new(1.0));
+    must len(k) == 3 && k[0] == k[1] && k[2].height(0.0, 0.0) == 9.0;
+    var w = World { ground: Hill::new(1.0), spare: Some(Flat { level: 0.5 }), more: map() };
+    must lowest(w) == 0.5;
+    w.spare = None;
+    w.ground = Flat { level: 4.0 };
+    w.ground.settle(1.0);
+    w.more["a"] = Flat { level: 7.0 };
+    must lowest(w) == 3.0 && w.more["a"].height(0.0, 0.0) == 7.0;
+}

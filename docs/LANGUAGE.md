@@ -100,6 +100,47 @@ check colours {
 - A choice cannot hold itself directly. Hold it in a list: `Node { below: [Tree] }`.
 - As JSON: `"Clear"`, `{"Grey": 0.5}`, `{"Mix": {"a": [0, 0, 0], ..}}`. Exported Rust has a real `enum`.
 
+## Methods and traits
+
+`impl` gives a shape or a choice methods. A **trait** says what several of them can do:
+
+```kin
+trait Ground {
+    value height(&self, x: f32) -> f32;
+    value slope(&self, x: f32) -> f32 { self.height(x + 1.0) - self.height(x) }
+    value sink(&mut self, by: f32) { }
+}
+value Flat { level: f32, }
+value Hill { top: f32, }
+impl Ground for Flat {
+    value height(&self, x: f32) -> f32 { self.level }
+    value sink(&mut self, by: f32) { self.level -= by; }
+}
+impl Ground for Hill { value height(&self, x: f32) -> f32 { self.top - x * x } }
+impl Hill { value new(top: f32) -> Self { Hill { top } } }
+
+value steepest(all: [Ground]) -> f32 { max(for g in all { abs(g.slope(1.0)) }) }
+check grounds {
+    var flat = Flat { level: 2.0 };
+    flat.sink(0.5);
+    must flat.height(9.0) == 1.5 && steepest([flat, Hill::new(3.0)]) == 3.0;
+}
+```
+
+- A method is a value named `Flat::height`. `x.height(1.0)`, `height(x, 1.0)` and `Flat::height(x, 1.0)` are the same call. The first
+  parameter is `self`, `&self` or `&mut self`; without it, only the last form works. `Self` is the shape. A value without parameters
+  is a constant of the shape: `Hill::LOW`.
+- A method with a body in the trait can be left out in an `impl`. A missing one, one too many or one with other types is an error (K058).
+- A type named after a trait holds **any shape that has it**, also in lists, maps, `?` and fields. `&impl Ground`, `&dyn Ground` and
+  `Box<dyn Ground>` are other ways to write it. A shape becomes one by itself where one is wanted.
+- It stays a value: a copy is a copy and `==` compares. Underneath it is a choice of all shapes with the trait, so
+  `match g { Ground::Flat(f) => .., _ => .. }` takes the shape out again.
+- A value such as `f(g: &Ground)` that only calls methods on `g` or passes it on is made once for each shape it is given, and then
+  asks nothing while it runs.
+- A trait has no types or generics of its own, and a method cannot take a second `Ground` as an argument.
+- In exported Rust, methods are methods and a trait is an `enum`. To fill in a trait that the Rust program already has, see
+  [Working with a Rust program](#working-with-a-rust-program).
+
 ## Values that can fail
 
 `T!` holds either an answer, `Ok(x)`, or the reason there is none, `Err(why)` with a `str`. (`Result<T>` is read as the same.)
@@ -308,6 +349,21 @@ check borrowing {
 - A shape cannot lead to itself through `&t` (K042), what borrows cannot be read from a file (K051) or remembered with `kept 100` (K041).
 - Exported Rust has real references, with lifetimes where Rust needs them. Not possible in a shader.
 
+## Sharing
+
+`Arc<T>` is a `T` that many can hold without a copy, such as a sound that ten players play:
+
+```kin
+value Sound { rate: int, at: [f32], }
+value Player { sound: Arc<Sound>, from: int, }
+value players(s: Sound, n: int) -> [Player] { let one = Arc::new(s); [for i in 0..n { Player { sound: one, from: i } }] }
+check shared { let p = players(Sound { rate: 48000, at: [1.0, 2.0] }, 3); must p[2].sound.at[1] == 2.0 && len(p[0].sound.at) == 2; }
+```
+
+It reads like the value itself, goes where a `T` or `&T` is wanted, and a `T` becomes one where one is wanted. What it holds never
+changes: copy it with `clone(x)`, change the copy and put that in. Without a build it is a plain value, and only exported Rust shares
+the memory. `Arc<[f32]>` and `Arc<str>` are written so in Rust as well. Shapes for files cannot hold one.
+
 ## Loops
 
 - `for x in xs`, `for i in 0..n`, `0..=n`, `for (i, x) in enumerate(xs)`, `for (a, b) in zip(xs, ys)`, `while`.
@@ -334,6 +390,18 @@ Rust. The answer is the same with any number of cores, because an item may not c
 or `return` out of it (K040). Use it for few, heavy items (a millisecond or more each): starting the cores costs time. If items
 fail, the first one in order is reported. Without a build, the memory an item used is given back when the item is done, and cores
 that other checks are using are left to them. `KIN_CORES=1` uses one core.
+
+`par(a, b, ..)` computes **different** things at the same time and gives them as a tuple. The same rules hold:
+
+```kin
+value Song { low: [f32], high: [f32], }
+value tone(n: int, step: f32) -> [f32] { [for i in 0..n { sin(f32(i) * step) }] }
+value song(n: int) -> Song { let (low, high) = par(tone(n, 0.01), tone(2 * n, 0.1)); Song { low, high } }
+check both { must len(song(10).high) == 20; }
+```
+
+Each part can be a block. Exported Rust starts a thread for every part but the first (`std::thread::scope`), so use it for parts of a
+tenth of a millisecond or more. Threads that go on after the answer, locks and channels stay with the program around Kinyras.
 
 ## Changing an argument
 
@@ -419,6 +487,20 @@ over the same way. `rustc` then computes the items several at a time, so this is
 - Shares are measured on Kinyras's own machine code. In exported Rust, copies and short loops can weigh less.
 
 ## Working with a Rust program
+
+**Traits that some Rust already has.** `as rust "path"` after the name of a trait makes exported Rust implement that trait:
+
+```
+trait Source as rust "crate::Source" {
+    value render(&mut self, out: &mut [f32]) -> bool;
+    value skip(&mut self, frames: usize) -> bool { .. }
+}
+impl Source for Tone { value render(&mut self, out: &mut [f32]) -> bool { .. } }
+```
+
+gives `impl crate::Source for Tone`. All methods take `self`, and their types are those of the Rust trait: `usize` and `u64` are written as
+such and are an `int` inside. A `&mut [T]` there is a part of a list, so the methods may change its items but not how many there are (K058).
+A shape for one host alone stays a value: `render` can be checked without the host.
 
 **Types that some Rust already has.** `as rust "path"` says that a shape or a choice is a type of the program that the exported Rust
 goes into:

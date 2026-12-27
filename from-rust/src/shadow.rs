@@ -70,7 +70,9 @@ fn wrapped(ts: &Types, id: Id, b: &Bytes) -> Option<(usize, usize, String)> {
         What::Method { owner, f, output, .. } => (&f.sig, &f.block, Some(owner), output.as_ref()),
         _ => return None,
     };
-    if sig.constness.is_some() || sig.unsafety.is_some() {
+    // `impl Into<String>` cannot be looked at from outside
+    let hidden = sig.inputs.iter().any(|a| matches!(a, syn::FnArg::Typed(t) if src(&t.ty).split(' ').any(|w| w == "impl"))) || sig.generics.type_params().next().is_some();
+    if hidden || sig.constness.is_some() || sig.unsafety.is_some() {
         return None;
     }
     // The trait around the old body has the lifetimes of the block around the method, which cannot be named from inside it

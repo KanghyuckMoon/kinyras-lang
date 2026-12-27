@@ -23,6 +23,8 @@ used. If it is slower, the language is fixed first.
 - JSON without a fixed shape (`Json`), shapes and answers that borrow (`&T`) without lifetimes to write, and types of the Rust
   around it (`as rust`)
 - Files and the clock, in `act`s that are kept apart from values
+- Methods and traits (`impl`, `trait`), also ones that the Rust around it already has; different computations at the same time
+  (`par(a, b)`), and one value for many holders (`Arc`)
 
 ## 1. Use exported Rust in a real product (in progress)
 Keep the Kinyras source as the original and ship the Rust that `kin rust` writes. It should run about as fast as Rust
@@ -30,8 +32,8 @@ written by hand, and a test should fail if the two ever drift apart.
 
 ## 2. Move more computations, one at a time
 - Start new computations in Kinyras
-- Add what they turn out to need. What blocks the most of our own Rust now, in order: traits,
-  threads, other programs and the network
+- Add what they turn out to need. What blocks the most of our own Rust now, in order: `Box`, `Rc` and
+  `Cell`, printing, closures that are kept, generics
 - Lay out data and handle several items at once automatically, to close the speed gap with Rust
 
 ## 3. Shaders

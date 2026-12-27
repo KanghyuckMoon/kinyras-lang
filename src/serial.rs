@@ -68,6 +68,7 @@ pub fn can(t: &Type, shapes: &[Shape]) -> Result<(), No> {
         Type::Unit | Type::Never => no("there is no value to read or write".into(), "it gives nothing", "give it a value".into()),
         Type::Array(e, n) if *n > 32 => no(format!("files cannot hold {}", t.say(shapes)), "an array in a file has at most 32 items", format!("use a list: [{}]", e.say(shapes))),
         Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => can(t, shapes),
+        Type::Arc(t) => no(format!("files cannot hold {}", Type::Arc(t.clone()).say(shapes)), "a file would hold it once for each that shares it", format!("keep {} in the shape for files, and share it after reading", t.say(shapes))),
         Type::Tuple(v) => v.iter().try_for_each(|t| can(t, shapes)),
         Type::Map(k, v) if **v != Type::Unit => if **k == Type::Str || k.whole() { can(v, shapes) } else {
             no(format!("files cannot hold {}", t.say(shapes)), "the names in a file are strings", format!("use map<str, {}>, or a list of pairs", v.say(shapes)))
@@ -110,7 +111,7 @@ pub fn fits(s: &Shape, shapes: &[Shape]) -> Result<(), No> {
 pub fn given(t: &Type, shapes: &[Shape]) -> Vec<(usize, usize)> {
     fn look(t: &Type, shapes: &[Shape], seen: &mut Vec<usize>) {
         match t {
-            Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) => look(t, shapes, seen),
+            Type::List(t) | Type::Opt(t) | Type::Array(t, _) | Type::Ref(t) | Type::Arc(t) => look(t, shapes, seen),
             Type::Tuple(v) => v.iter().for_each(|t| look(t, shapes, seen)),
             Type::Map(k, v) => [k, v].into_iter().for_each(|t| look(t, shapes, seen)),
             Type::Shape(i) if !seen.contains(i) => {
@@ -189,7 +190,7 @@ impl Serialize for At<'_> {
             x.end()
         };
         match self.t {
-            Type::Ref(_) => unreachable!("erased before machine code"),
+            Type::Ref(_) | Type::Arc(_) => unreachable!("erased before machine code"),
             Type::Unit | Type::Never => s.serialize_unit(),
             Type::Bool => (self.get::<u8>() != 0).serialize(s),
             Type::Int => self.get::<i64>().serialize(s),
@@ -284,7 +285,7 @@ impl<'de> DeserializeSeed<'de> for At<'_> {
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         use crate::tir::Small;
         match self.t {
-            Type::Ref(_) => unreachable!("erased before machine code"),
+            Type::Ref(_) | Type::Arc(_) => unreachable!("erased before machine code"),
             Type::Unit | Type::Never => Ok(()),
             Type::Bool => bool::deserialize(d).map(|x| self.put(u32::from(x))),
             Type::Int => leaf::<i64, D>(self, d),

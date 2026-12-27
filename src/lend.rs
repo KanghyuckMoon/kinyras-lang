@@ -110,6 +110,7 @@ impl<'a> Walk<'a> {
         match &e.k {
             K::Local(i) => self.under.get(i).cloned().unwrap_or_else(|| [(*i, Pos::default())].into()),
             K::Field(a, _) | K::Comp(a, _) | K::At(a, ..) | K::CompAt(a, ..) | K::Unwrap(a, _) | K::Key(a, ..) | K::Slice(a, ..) => self.at(a),
+            K::Deref(a) if matches!(a.ty, Type::Arc(_)) => self.at(a),
             K::Deref(a) => self.got.get(&std::ptr::from_ref(&**a)).cloned().unwrap_or_default(),
             // text written in the program, and values computed once, stay
             K::S(_) => Loans::new(),
