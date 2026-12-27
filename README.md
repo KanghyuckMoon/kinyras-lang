@@ -10,6 +10,11 @@ works, `kin rust` writes it as Rust that you can keep and edit, and `kin slang` 
 
 **[Try it in your browser](https://moonswork.stream/play/)**, with nothing to install.
 
+## Why it exists
+
+I develop with an AI, Claude Opus. Compiling and building took so long that every check had to wait for it, and that slowed the
+whole development down. I made Kinyras to take that wait away.
+
 - **No build step.** Source goes straight to machine code in milliseconds.
 - **Only what changed is computed again.** Results are kept between runs. After an edit, Kinyras reruns the steps whose
   code or input really changed, and stops as soon as a result comes out the same as before.
