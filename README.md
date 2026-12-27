@@ -35,7 +35,7 @@ target/release/kin check examples/terrain.kin
 
 The command is called `kin`. It has nothing to do with [Kin](https://github.com/kin-lang/kin), a language in Kinyarwanda that has the same command and file ending.
 
-Building takes one to two minutes, once. Then the first run computes everything:
+Building takes one to three minutes, once. Then the first run computes everything:
 
 ```
 3 checks, 3 passed. read 0.4 ms, prepare 0.2 ms, check 625.7 ms (of which compiling 5.5 ms, 6 KB)
@@ -66,6 +66,14 @@ picture follows. A mistake is shown below the picture, with its place and a fix.
 ```
 target/release/kin rust examples/terrain.kin -- plain tests > terrain.rs
 rustc -O --edition 2024 --test terrain.rs && ./terrain
+```
+
+That is for Linux and for Git Bash. Windows PowerShell 5.1 writes `>` in an encoding that `rustc` cannot read, so there:
+
+```
+cmd /c "target\release\kin rust examples/terrain.kin -- plain tests > terrain.rs"
+rustc -O --edition 2024 --test terrain.rs
+./terrain
 ```
 
 `plain` writes Rust to read and edit: every value is a function of its own, comments stay, and only the helpers that are
@@ -154,15 +162,15 @@ Git Bash, with everyday apps open):
 
 | edit | Kinyras, Linux | Rust, Linux | Kinyras, Windows | Rust, Windows |
 |---|---|---|---|---|
-| a limit in a check | 20 ms | 413 ms | 63 ms | 619 ms |
-| the last stage | 23 ms | 403 ms | 70 ms | 703 ms |
-| the slow stage | 841 ms | 413 ms | 657 ms | 612 ms |
+| a limit in a check | 20 ms | 413 ms | 67 ms | 603 ms |
+| the last stage | 23 ms | 403 ms | 63 ms | 551 ms |
+| the slow stage | 841 ms | 413 ms | 541 ms | 546 ms |
 
 These times include starting the program. Another cloud machine of the same kind gave 11, 13 and 655 ms for Kinyras, so
-measure on your own. The Windows times are from an older version.
+measure on your own.
 
 The last row is the honest other side: when an edit really changes the expensive part, it has to be computed, and Kinyras
-machine code is slower than optimised Rust.
+machine code is slower than optimised Rust. Building the Rust costs time too, so on the Windows machine the two came out even.
 
 What it costs:
 
