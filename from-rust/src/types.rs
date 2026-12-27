@@ -16,6 +16,8 @@ pub enum Ty {
     Str,
     /// A `char`: a string of one character
     Char,
+    /// A string whose parts are names: comparing, sorting and cutting go by the names, not by the letters
+    Path,
     /// `serde_json::Value`
     Json,
     Map(Box<Ty>, Box<Ty>),
@@ -118,7 +120,7 @@ impl Ty {
 pub const INTS: &[&str] = &["usize", "u64", "u32", "i32", "i64", "isize", "u8", "u16"];
 const QUEUES: &[&str] = &["VecDeque", "BinaryHeap", "IndexMap"];
 const THREADS: &[&str] = &["Mutex", "RwLock", "Arc", "OnceLock", "LazyLock", "Condvar", "AtomicU64", "AtomicU32", "AtomicUsize", "AtomicBool"];
-const FILES: &[&str] = &["File", "PathBuf", "Path", "Instant", "Duration", "SystemTime", "Command"];
+const FILES: &[&str] = &["File", "SystemTime", "Command", "Child", "Stdio", "TcpStream", "BufReader", "BufWriter", "DirEntry", "Metadata"];
 const POINTERS: &[&str] = &["Box", "Rc", "RefCell", "Cell", "Cow", "PhantomData"];
 
 pub struct Sig {
@@ -326,15 +328,21 @@ impl<'a> Types<'a> {
         // an error of a library is what it says
         let from = if p.segments.len() > 1 { p.segments[0].ident.to_string() } else { String::new() };
         match n.as_str() {
-            "Error" if ["serde_json", "toml", "anyhow"].contains(&from.as_str()) => Ty::Str,
+            "Error" if ["serde_json", "toml", "anyhow", "io"].contains(&from.as_str()) => Ty::Str,
             "ParseIntError" | "ParseFloatError" | "ParseBoolError" => Ty::Str,
+            "HashMap" | "BTreeMap" | "FxHashMap" | "HashSet" | "BTreeSet" | "FxHashSet" if arg(0) == Some(Ty::Path) => no("paths as keys"),
             "HashMap" | "BTreeMap" | "FxHashMap" => Ty::Map(Box::new(arg(0).unwrap_or(Ty::Unknown)), Box::new(arg(1).unwrap_or(Ty::Unknown))),
             "HashSet" | "BTreeSet" | "FxHashSet" => Ty::Set(Box::new(arg(0).unwrap_or(Ty::Unknown))),
             _ if QUEUES.contains(&n.as_str()) => no("queues"),
             _ if THREADS.contains(&n.as_str()) => no("threads and shared state"),
-            _ if FILES.contains(&n.as_str()) => no("files, processes, time"),
+            "Path" | "PathBuf" => Ty::Path,
+            "OsStr" | "OsString" => Ty::Str,
+            // seconds
+            "Instant" | "Duration" => Ty::F64,
+            _ if FILES.contains(&n.as_str()) => no("open files, processes, streams"),
             _ if POINTERS.contains(&n.as_str()) => no("Box, Rc, Cell"),
-            "Result" if p.segments.len() > 1 && ["io", "fmt"].contains(&p.segments[p.segments.len() - 2].ident.to_string().as_str()) => no("files, processes, time"),
+            "Result" if p.segments.len() > 1 && p.segments[p.segments.len() - 2].ident == "io" => Ty::Res(Box::new(arg(0).unwrap_or(Ty::Unknown)), Box::new(Ty::Str)),
+            "Result" if p.segments.len() > 1 && p.segments[p.segments.len() - 2].ident == "fmt" => no("traits"),
             "Result" => {
                 let e = match &last.arguments {
                     syn::PathArguments::AngleBracketed(a) => a.args.iter().filter_map(|a| if let syn::GenericArgument::Type(t) = a { Some(self.reason(at, me, t, deep)) } else { None }).nth(1),
@@ -354,7 +362,7 @@ impl<'a> Types<'a> {
         if let syn::Type::Path(p) = t {
             let v = segments(&p.path);
             let last = v.last().unwrap().as_str();
-            if last == "Error" && (v.len() == 1 && self.w.item(at, &v, |_| true).is_none() || v[0] == "anyhow") || last == "Box" && !matches!(&p.path.segments.last().unwrap().arguments, syn::PathArguments::AngleBracketed(a) if matches!(a.args.first(), Some(syn::GenericArgument::Type(syn::Type::Path(_))))) {
+            if last == "Error" && (v.len() == 1 && self.w.item(at, &v, |_| true).is_none() || v[0] == "anyhow" || v.len() > 1 && v[v.len() - 2] == "io") || last == "Box" && !matches!(&p.path.segments.last().unwrap().arguments, syn::PathArguments::AngleBracketed(a) if matches!(a.args.first(), Some(syn::GenericArgument::Type(syn::Type::Path(_))))) {
                 return Ty::Str;
             }
         }

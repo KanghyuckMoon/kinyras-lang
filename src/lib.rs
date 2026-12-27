@@ -2,10 +2,14 @@
 //!
 //! `syntax` reads the text, `check` resolves names and types and makes `tir`, `jit` turns it into machine code,
 //! `rust_out` into Rust source (`lean` finds the copies it can leave out, `plain` makes it pleasant to read) and `slang_out` into shader source. `rt` is what machine code calls while it runs.
+//! `wasm` takes the place of the machine code when Kinyras runs in a web page, and `page` of what `files` cannot ask there.
 //! `slow` finds where the time goes.
 //! `key` tells whether code is unchanged, `memo` reruns only as far as values really change, and `store` keeps the records.
 pub mod check;
 pub mod data;
+pub mod files;
+#[cfg(target_family = "wasm")]
+mod page;
 pub mod jit;
 pub mod live;
 pub mod key;
@@ -25,6 +29,8 @@ pub mod store;
 pub mod syntax;
 pub mod text;
 pub mod tir;
+#[cfg(target_family = "wasm")]
+pub mod wasm;
 
 use syntax::Pos;
 

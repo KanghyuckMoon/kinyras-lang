@@ -5,6 +5,10 @@
 //! single field `outside` is a struct of the shader's own.
 //!
 //! In a shader `int` has 32 bits. `sin`, `exp` and their like round as the GPU does, so answers agree closely, not to the bit.
+//!
+//! `glsl` writes the same for the shaders of a web page (GLSL ES 3.00). That language has no generics, no way out of two loops at once and
+//! no use before the declaration, so these are spelled out. Values without parameters are handed in instead of being computed for every point,
+//! and that way lists can be read too.
 use crate::check::{Program, each, each_in, walk};
 use crate::syntax::Op;
 use crate::tir::*;
@@ -48,6 +52,107 @@ struct Out<'a> {
     around: Vec<(char, usize)>,
     named: BTreeSet<(char, usize)>,
     fail: Option<String>,
+    web: Option<Web>,
+}
+/// What only a shader for a web page needs
+#[derive(Default)]
+struct Web {
+    /// name and text, each after those it needs
+    structs: Vec<(String, String)>,
+    /// functions that read an element of a list
+    loads: Vec<(String, String)>,
+    /// values the page hands in
+    given: BTreeSet<usize>,
+    /// names of the function that hold random numbers
+    rngs: BTreeSet<Id>,
+    /// loops and blocks that something inside a loop inside them has left
+    left: BTreeSet<(char, usize)>,
+}
+/// A shader for a web page
+pub struct Glsl {
+    pub text: String,
+    /// The values it wants, with the name of each in the shader: a uniform, or for a list a texture of whole numbers (`R32UI`, 2048 wide)
+    /// that holds the length of the list and then its memory
+    pub given: Vec<(usize, String)>,
+}
+/// Width of the texture that holds a list
+pub const WIDE: usize = 2048;
+
+const WEB_HEAD: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+"#;
+/// Each is written only if it is used, or if a later one that is used needs it
+const WEB_HELP: &[(&str, &str)] = &[
+    ("kin_signum", "float kin_signum(float x) { return uintBitsToFloat((floatBitsToUint(x) & 0x80000000u) | 0x3f800000u); }"),
+    ("kin_round", "float kin_round(float x) { return trunc(x + (x < 0.0 ? -0.5 : 0.5)); }"),
+    ("kin_powf", "float kin_powf(float x, float y) { return y == 0.0 ? 1.0 : pow(x, y); }"),
+    ("kin_powi", "float kin_powi(float x, int n)\n{\n    float r = 1.0;\n    for (int i = 0; i < abs(n); i++)\n        r *= x;\n    return n < 0 ? 1.0 / r : r;\n}"),
+    ("kin_fmod", "float kin_fmod(float x, float y) { return x - y * trunc(x / y); }"),
+    ("kin_rem", "int kin_rem(int x, int y) { return x - x / y * y; }"),
+    ("kin_finite", "bool kin_finite(float x) { return !(isinf(x) || isnan(x)); }"),
+    ("kin_word", "uint kin_word(usampler2D list, int i) { return texelFetch(list, ivec2(i & 2047, i >> 11), 0).x; }"),
+    ("kin_wide", "// whole numbers of 64 bits, for `rng`: the low half and the high half\nuvec2 kin_wide(int x) { return uvec2(uint(x), x < 0 ? 0xffffffffu : 0u); }"),
+    ("kin_add", "uvec2 kin_add(uvec2 a, uvec2 b) { uint x = a.x + b.x; return uvec2(x, a.y + b.y + (x < a.x ? 1u : 0u)); }"),
+    ("kin_neg", "uvec2 kin_neg(uvec2 a) { return kin_add(~a, uvec2(1u, 0u)); }"),
+    ("kin_mul", "uvec2 kin_mul(uvec2 a, uvec2 b)\n{\n    uint al = a.x & 0xffffu, ah = a.x >> 16, bl = b.x & 0xffffu, bh = b.x >> 16;\n    uint low = al * bl, x = al * bh, y = ah * bl;\n    uint m = (low >> 16) + (x & 0xffffu) + (y & 0xffffu);\n    return uvec2((m << 16) | (low & 0xffffu), ah * bh + (x >> 16) + (y >> 16) + (m >> 16) + a.x * b.y + a.y * b.x);\n}"),
+    ("kin_next", "uint kin_next(inout uvec4 s)\n{\n    uvec2 a = s.xy;\n    s.xy = kin_add(kin_mul(a, uvec2(0x4c957f2du, 0x5851f42du)), s.zw);\n    uvec2 b = uvec2((a.x >> 18) | (a.y << 14), a.y >> 18) ^ a;\n    uint r = (b.x >> 27) | (b.y << 5), by = a.y >> 27;\n    return (r >> by) | (r << ((32u - by) & 31u));\n}"),
+    ("kin_rng", "uvec4 kin_rng(uvec2 seed, uvec2 stream)\n{\n    uvec4 s = uvec4(0u, 0u, (stream.x << 1) | 1u, (stream.y << 1) | (stream.x >> 31));\n    kin_next(s);\n    s.xy = kin_add(s.xy, seed);\n    kin_next(s);\n    return s;\n}"),
+    ("kin_rand", "float kin_rand(inout uvec4 s) { return float(kin_next(s) >> 8) / 16777216.0; }"),
+];
+
+/// The value `want` and all it needs, as GLSL ES 3.00 without a `main`. The values named in `live` are handed in, so that a change of
+/// their numbers needs no new shader; so are all others that have no parameters and are more than a number, if a page can hand them in.
+pub fn glsl(p: &Program, want: &str, live: &[&str], prefix: &str) -> Result<Glsl, String> {
+    let first = *p.index.get(want).ok_or(format!("there is no value named `{want}`"))?;
+    // what is handed in needs nothing else
+    let handed = |k: usize| {
+        let f = &p.funcs[k];
+        let simple = matches!(f.ret, Type::F32 | Type::Int | Type::Bool | Type::V2 | Type::V3 | Type::Small(Small::U32 | Small::I32) | Type::List(_));
+        f.params.is_empty() && !f.act && simple && f.body.as_ref().is_some_and(|b| live.contains(&f.name.as_str()) || !matches!(bare(b).k, K::F(_) | K::I(_) | K::B(_)))
+    };
+    // each after those it needs; a shader cannot call itself
+    fn visit(p: &Program, k: usize, handed: &dyn Fn(usize) -> bool, open: &mut Vec<usize>, done: &mut Vec<usize>) -> Result<(), String> {
+        if done.contains(&k) { return Ok(()); }
+        if open.contains(&k) { return Err(format!("K050 `{}` cannot run in a shader: it calls itself", p.funcs[k].name)); }
+        open.push(k);
+        let mut calls = Vec::new();
+        match &p.funcs[k].body {
+            _ if handed(k) => {}
+            Some(b) => each(b, &mut |e| if let K::Call(k, _) = &e.k { calls.push(*k) }),
+            None => return Err(format!("K050 `{}` cannot run in a shader: it comes from outside", p.funcs[k].name)),
+        }
+        for k in calls { visit(p, k, handed, open, done)?; }
+        open.pop();
+        done.push(k);
+        Ok(())
+    }
+    let mut all = Vec::new();
+    visit(p, first, &handed, &mut Vec::new(), &mut all)?;
+    let given: BTreeSet<usize> = all.iter().copied().filter(|k| handed(*k)).collect();
+    let mut o = Out { p, prefix, s: String::new(), deep: 0, temps: 0, f: 0, alias: HashMap::new(), changed: BTreeSet::new(), around: Vec::new(), named: BTreeSet::new(), fail: None, web: Some(Web { given: given.clone(), ..Web::default() }) };
+    let mut top = String::new();
+    for &k in &given {
+        let (t, n) = (o.ty(&p.funcs[k].ret), o.name(k));
+        let _ = writeln!(top, "uniform {t} {n};");
+    }
+    for k in all.into_iter().filter(|k| !given.contains(k)) {
+        o.func(k);
+        if let Some(why) = o.fail.take() {
+            return Err(format!("K050 `{}` cannot run in a shader: {why}", p.funcs[k].name));
+        }
+    }
+    let given = given.into_iter().map(|k| (k, o.name(k))).collect();
+    let web = o.web.take().unwrap();
+    let texts = |v: Vec<(String, String)>| v.into_iter().map(|x| x.1).collect::<String>();
+    let mut body = format!("{}{}", texts(web.loads), o.s);
+    let mut help = String::new();
+    for (n, text) in WEB_HELP.iter().rev() {
+        if help.contains(&format!("{n}(")) || body.contains(&format!("{n}(")) { help = format!("{text}\n{help}"); }
+    }
+    body.insert_str(0, &help);
+    Ok(Glsl { text: format!("{WEB_HEAD}{}{top}\n{body}", texts(web.structs)), given })
 }
 
 /// The values named in `want`, and all they need, as one Slang file. Every name gets `prefix` in front.
@@ -64,7 +169,7 @@ pub fn export(p: &Program, want: &[&str], prefix: &str) -> Result<String, String
             }
         }
     }
-    let mut o = Out { p, prefix, s: String::new(), deep: 0, temps: 0, f: 0, alias: HashMap::new(), changed: BTreeSet::new(), around: Vec::new(), named: BTreeSet::new(), fail: None };
+    let mut o = Out { p, prefix, s: String::new(), deep: 0, temps: 0, f: 0, alias: HashMap::new(), changed: BTreeSet::new(), around: Vec::new(), named: BTreeSet::new(), fail: None, web: None };
     // shapes in the order in which they need each other
     let mut shapes = Vec::new();
     for &k in &all {
@@ -126,6 +231,19 @@ fn word(n: &str) -> String {
         "row_major", "column_major", "snorm", "unorm", "payload", "continue", "break", "new", "delete", "template", "operator", "sizeof", "lineadj", "triangleadj", "vertices", "indices", "primitives", "nointerpolation", "noperspective", "globallycoherent",
     ];
     if TAKEN.contains(&n.as_str()) { format!("{n}_") } else { n }
+}
+
+/// A name as GLSL allows it: English letters, and no two `_` side by side
+fn plain_word(n: &str) -> String {
+    let mut s = String::new();
+    for c in n.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' && !s.ends_with('_') { s.push(c) } else if c == '_' { s += "0_" } else { let _ = write!(s, "u{:x}", c as u32); }
+    }
+    s
+}
+/// A type as part of a name
+fn flat_name(t: &str) -> String {
+    t.replace('[', "x").replace(']', "")
 }
 
 /// A value given without any line before it, however often it is written: worth no name
@@ -202,8 +320,116 @@ impl Out<'_> {
         self.fail.get_or_insert(why.into());
         "0".into()
     }
+    /// The name of a field
+    fn field(&self, n: &str) -> String {
+        if self.web.is_some() { plain_word(&format!("{}_", word(n))) } else { word(n) }
+    }
+    /// Types in GLSL. Structs are written down when they are first met
+    fn web_ty(&mut self, t: &Type) -> String {
+        match t {
+            Type::Array(t, 4) if **t == Type::F32 => "vec4".into(),
+            Type::Array(t, n) => {
+                let t = self.web_ty(t);
+                if t.ends_with(']') { return self.no("it has an array of arrays, which the shaders of a page do not have"); }
+                format!("{t}[{n}]")
+            }
+            Type::V2 => "vec2".into(),
+            Type::V3 => "vec3".into(),
+            Type::List(_) => "usampler2D".into(),
+            Type::Opt(x) => { let x = self.web_ty(x); self.web_struct(format!("Kin_opt_{}", flat_name(&x)), &[("bool".into(), "some".into()), (x, "v".into())]) }
+            Type::Tuple(v) => {
+                let v: Vec<(String, String)> = v.iter().enumerate().map(|(k, t)| (self.web_ty(t), format!("a{k}"))).collect();
+                let n = v.iter().map(|x| format!("_{}", flat_name(&x.0))).collect::<String>();
+                self.web_struct(format!("Kin{n}"), &v)
+            }
+            Type::Shape(i) if !self.p.shapes[*i].opaque() => {
+                let p = self.p;
+                let v: Vec<(String, String)> = p.shapes[*i].fields.iter().map(|(n, t)| (self.web_ty(t), self.field(n))).collect();
+                if v.iter().any(|x| x.0 == "usampler2D") { return self.no("it has a shape with a list inside"); }
+                self.web_struct(plain_word(&format!("{}{}", self.prefix, p.shapes[*i].name)), &v)
+            }
+            Type::Shape(_) => self.no("it uses a type from outside"),
+            _ => self.ty(t),
+        }
+    }
+    fn web_struct(&mut self, name: String, fields: &[(String, String)]) -> String {
+        let web = self.web.as_mut().unwrap();
+        if !web.structs.iter().any(|x| x.0 == name) {
+            let v: String = fields.iter().map(|(t, n)| format!("    {t} {n};\n")).collect();
+            web.structs.push((name.clone(), format!("struct {name}\n{{\n{v}}};\n")));
+        }
+        name
+    }
+    /// Text that makes a value from its parts
+    fn made(&mut self, t: &Type, parts: &str) -> String {
+        if self.web.is_some() { format!("{}({parts})", self.ty(t)) } else { self.held(t, format!("{{ {parts} }}")) }
+    }
+    fn zero(&mut self, t: &Type) -> String {
+        let parts: Vec<String> = match t {
+            Type::Opt(x) => vec!["false".into(), self.zero(x)],
+            Type::Tuple(v) => v.iter().map(|t| self.zero(t)).collect(),
+            Type::Shape(i) => { let p = self.p; p.shapes[*i].fields.iter().map(|f| self.zero(&f.1)).collect() }
+            Type::Array(x, n) if **x != Type::F32 || *n != 4 => vec![self.zero(x); *n],
+            _ => vec!["0".into()],
+        };
+        format!("{}({})", self.ty(t), parts.join(", "))
+    }
+    /// A value from the words of a list, of which the first is `at + from`
+    fn from_words(&mut self, t: &Type, from: &mut usize) -> String {
+        let mut one = |to: &str| { *from += 1; format!("{to}(kin_word(list, at + {}))", *from - 1) };
+        let parts: Vec<String> = match t {
+            Type::F32 => return one("uintBitsToFloat"),
+            Type::Small(Small::U32) => return one("uint"),
+            Type::Small(Small::I32) => return one("int"),
+            Type::Bool => return one("bool"),
+            // the low half
+            Type::Int => { let s = one("int"); *from += 1; return s; }
+            Type::V2 => (0..2).map(|_| one("uintBitsToFloat")).collect(),
+            Type::V3 => (0..3).map(|_| one("uintBitsToFloat")).collect(),
+            Type::Opt(x) => vec![one("bool"), self.from_words(x, from)],
+            Type::Tuple(v) => v.iter().map(|t| self.from_words(t, from)).collect(),
+            Type::Shape(i) => { let p = self.p; p.shapes[*i].fields.iter().map(|f| self.from_words(&f.1, from)).collect() }
+            Type::Array(x, n) => (0..*n).map(|_| self.from_words(x, from)).collect(),
+            _ => return self.no("it has a list inside a list, or of strings"),
+        };
+        format!("{}({})", self.ty(t), parts.join(", "))
+    }
+    /// The element `at` of a list
+    fn element(&mut self, list: &E, at: &E, t: &Type) -> String {
+        let at = self.val(at);
+        let list = self.place(list);
+        let ty = self.ty(t);
+        let name = format!("kin_at_{}", flat_name(&ty));
+        if self.fail.is_none() && !self.web.as_ref().unwrap().loads.iter().any(|x| x.0 == name) {
+            let mut n = 0;
+            let v = self.from_words(t, &mut n);
+            let text = if n == 1 { format!("{ty} {name}(usampler2D list, int i) {{ return {}; }}\n", v.replace("at + 0", "i + 1")) }
+                else { format!("{ty} {name}(usampler2D list, int i)\n{{\n    int at = 1 + {n} * i;\n    return {v};\n}}\n") };
+            self.web.as_mut().unwrap().loads.push((name.clone(), text));
+        }
+        format!("{name}({list}, {at})")
+    }
+    /// A whole number in 64 bits, which the seeds of `rng` need
+    fn wide(&mut self, e: &E) -> String {
+        match &bare(e).k {
+            K::I(x) => format!("uvec2({}u, {}u)", *x as u32, (*x >> 32) as u32),
+            K::Copy(a) => self.wide(a),
+            K::Neg(a) => format!("kin_neg({})", self.wide(a)),
+            K::Bin(op @ (Op::Add | Op::Sub | Op::Mul), a, b, _) => {
+                let (a, b) = (self.wide(a), self.wide(b));
+                match op {
+                    Op::Add => format!("kin_add({a}, {b})"),
+                    Op::Sub => format!("kin_add({a}, kin_neg({b}))"),
+                    _ => format!("kin_mul({a}, {b})"),
+                }
+            }
+            _ => format!("kin_wide({})", self.val(e)),
+        }
+    }
     fn ty(&mut self, t: &Type) -> String {
         match t {
+            Type::Array(..) | Type::V2 | Type::V3 | Type::List(_) | Type::Opt(_) | Type::Shape(_) if self.web.is_some() => self.web_ty(t),
+            Type::Tuple(v) if self.web.is_some() && !v.is_empty() => self.web_ty(t),
             Type::Ref(_) => self.no("it borrows"),
             Type::Unit | Type::Never => "void".into(),
             Type::Bool => "bool".into(),
@@ -224,7 +450,8 @@ impl Out<'_> {
         }
     }
     fn name(&self, k: usize) -> String {
-        word(&format!("{}{}", self.prefix, self.p.funcs[k].name))
+        let n = word(&format!("{}{}", self.prefix, self.p.funcs[k].name));
+        if self.web.is_some() { plain_word(&n) } else { n }
     }
     fn head(&mut self, k: usize) -> String {
         let f = &self.p.funcs[k];
@@ -236,7 +463,12 @@ impl Out<'_> {
         let n = &self.p.funcs[self.f].locals[i].name;
         // a name may hold any letter, Slang's may not
         let n: String = n.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        format!("{}_{i}", n.trim_matches('_'))
+        let n = format!("{}_{i}", n.trim_matches('_'));
+        match (self.web.is_some(), n.starts_with('_')) {
+            (true, true) => plain_word(&format!("x{n}")),
+            (true, false) => plain_word(&n),
+            _ => n,
+        }
     }
     fn line(&mut self, s: &str) {
         self.s.extend(std::iter::repeat_n("    ", self.deep));
@@ -256,9 +488,11 @@ impl Out<'_> {
         if let (true, K::F(_) | K::I(_) | K::B(_)) = (f.params.is_empty(), &bare(body).k) {
             let (t, v) = (self.ty(&f.ret), self.val(bare(body)));
             let n = self.name(k);
-            return self.line(&format!("static const {t} {n} = {v};"));
+            let word = if self.web.is_some() { "const" } else { "static const" };
+            return self.line(&format!("{word} {t} {n} = {v};"));
         }
         self.temps = 0;
+        if let Some(w) = &mut self.web { (w.rngs, w.left) = Default::default(); }
         self.alias.clear();
         self.named.clear();
         self.changed.clear();
@@ -348,10 +582,11 @@ impl Out<'_> {
                 }));
                 self.leaves_back(*l, old);
                 self.around.pop();
-                let mark = if self.named.contains(&('b', *l)) { format!("b_{l}: ") } else { String::new() };
+                let mark = self.mark(('b', *l));
                 self.line(&format!("{mark}do"));
                 self.s += &text;
                 self.line("while (false);");
+                self.onward(('b', *l));
             }
             K::If(c, a, b) if clamped(e).is_none() => {
                 let c = self.val(c);
@@ -408,7 +643,15 @@ impl Out<'_> {
         match s {
             S::Let(id, e) => {
                 let l = &self.p.funcs[self.f].locals[*id];
-                if l.alias.is_some() && e.place() {
+                if self.web.is_some() && matches!(e.k, K::Rng(..)) {
+                    self.web.as_mut().unwrap().rngs.insert(*id);
+                    let (n, v) = (self.local(*id), self.val(e));
+                    return self.line(&format!("uvec4 {n} = {v};"));
+                }
+                // an element of a list is read once
+                let mut listed = false;
+                if self.web.is_some() && !matches!(e.ty, Type::List(_)) { each(e, &mut |e| listed |= matches!(&e.k, K::At(a, ..) if matches!(a.ty, Type::List(_)))); }
+                if l.alias.is_some() && e.place() && !listed {
                     let p = self.place(e);
                     self.alias.insert(*id, p);
                     return;
@@ -439,7 +682,7 @@ impl Out<'_> {
                     self.line(&format!("int {t} = {b};"));
                     t
                 };
-                if self.p.funcs[self.f].unroll.contains(i) {
+                if self.web.is_none() && self.p.funcs[self.f].unroll.contains(i) {
                     self.line("[unroll]");
                 }
                 self.looped(&format!("for (int {n} = {a}; {n} < {b}; {n}++)"), None, v);
@@ -466,8 +709,7 @@ impl Out<'_> {
                 if at + 1 == self.around.len() {
                     self.line("break;");
                 } else {
-                    self.named.insert(('b', *l));
-                    self.line(&format!("break b_{l};"));
+                    self.leave_far(('b', *l));
                 }
             }
             S::Expr(e) => self.run(e),
@@ -482,8 +724,34 @@ impl Out<'_> {
             return self.line("break;");
         }
         let w = self.around[at];
-        self.named.insert(w);
-        self.line(&format!("break w_{};", w.1));
+        self.leave_far(w);
+    }
+    /// Leaves a loop or block from inside another one
+    fn leave_far(&mut self, x: (char, usize)) {
+        self.named.insert(x);
+        if let Some(w) = &mut self.web {
+            w.left.insert(x);
+            self.line(&format!("left_{}{} = true;", x.0, x.1));
+            self.line("break;");
+        } else {
+            self.line(&format!("break {}_{};", x.0, x.1));
+        }
+    }
+    /// What stands before a loop or block that is left from afar: its label, or where there are none, the line that makes its sign
+    fn mark(&mut self, x: (char, usize)) -> String {
+        if !self.named.contains(&x) { return String::new(); }
+        if self.web.is_none() { return format!("{}_{}: ", x.0, x.1); }
+        self.line(&format!("bool left_{}{} = false;", x.0, x.1));
+        String::new()
+    }
+    /// After a loop or block: something in it may have left one further out too
+    fn onward(&mut self, x: (char, usize)) {
+        let Some(w) = &mut self.web else { return };
+        w.left.remove(&x);
+        if w.left.is_empty() { return; }
+        let v: Vec<String> = w.left.iter().map(|x| format!("left_{}{}", x.0, x.1)).collect();
+        self.line(&format!("if ({})", v.join(" || ")));
+        self.line("    break;");
     }
     fn looped(&mut self, head: &str, while_: Option<&E>, v: &[S]) {
         self.temps += 1;
@@ -498,9 +766,10 @@ impl Out<'_> {
             o.stmts(v);
         }));
         self.around.pop();
-        let mark = if self.named.contains(&w) { format!("w_{}: ", w.1) } else { String::new() };
+        let mark = self.mark(w);
         self.line(&format!("{mark}{head}"));
         self.s += &text;
+        self.onward(w);
     }
 
     fn place(&mut self, e: &E) -> String {
@@ -509,7 +778,7 @@ impl Out<'_> {
             K::Field(a, k) => {
                 let p = self.place(a);
                 match &a.ty {
-                    Type::Shape(i) => format!("{p}.{}", word(&self.p.shapes[*i].fields[*k].0)),
+                    Type::Shape(i) => format!("{p}.{}", self.field(&self.p.shapes[*i].fields[*k].0)),
                     _ => format!("{p}.a{k}"),
                 }
             }
@@ -519,6 +788,7 @@ impl Out<'_> {
                 format!("{}[{i}]", self.place(a))
             }
             K::Unwrap(a, _) => format!("{}.v", self.place(a)),
+            K::At(a, i, _) if self.web.is_some() => self.element(a, i, &e.ty),
             _ => {
                 let v = self.val(e);
                 // a part of a value that is not a name
@@ -592,6 +862,7 @@ impl Out<'_> {
             K::F(_) | K::D(_) => self.no("it has a number that is not finite, or an `f64`"),
             K::I(x) if e.ty == Type::Small(Small::U32) => format!("{x}u"),
             K::I(x) if i32::try_from(*x).is_err() => self.no(format!("{x} does not fit in 32 bits")),
+            K::I(x) if self.web.is_some() && *x == i64::from(i32::MIN) => "int(0x80000000u)".into(),
             K::I(x) => if *x < 0 { format!("({x})") } else { x.to_string() },
             K::B(x) => x.to_string(),
             K::Local(_) | K::Field(..) | K::Comp(..) | K::CompAt(..) | K::Unwrap(..) => self.place(e),
@@ -619,9 +890,13 @@ impl Out<'_> {
                 }
                 if (op, &a.ty) == (&Op::Rem, &Type::F32) {
                     let v = self.many(&[a, b]);
-                    return format!("fmod({}, {})", v[0], v[1]);
+                    return format!("{}({}, {})", if self.web.is_some() { "kin_fmod" } else { "fmod" }, v[0], v[1]);
                 }
                 let v = self.many(&[a, b]);
+                // `%` of numbers below 0 is not defined there
+                if self.web.is_some() && *op == Op::Rem && a.ty != Type::Small(Small::U32) {
+                    return format!("kin_rem({}, {})", v[0], v[1]);
+                }
                 let sign = match op {
                     Op::Add => "+", Op::Sub => "-", Op::Mul => "*", Op::Div => "/", Op::Rem => "%", Op::Lt => "<", Op::Le => "<=",
                     Op::Gt => ">", Op::Ge => ">=", Op::Eq => "==", Op::Ne => "!=", Op::And => "&&", Op::Or => "||",
@@ -632,6 +907,7 @@ impl Out<'_> {
             K::Not(a) => format!("(!{})", self.val(a)),
             K::Math(m, v) => self.math(*m, v),
             K::Call(k, v) if v.is_empty() && self.p.funcs[*k].body.as_ref().is_some_and(|b| matches!(bare(b).k, K::F(_) | K::I(_) | K::B(_))) => self.name(*k),
+            K::Call(k, _) if self.web.as_ref().is_some_and(|w| w.given.contains(k)) => self.name(*k),
             K::Call(k, v) => {
                 let a = self.many(&v.iter().collect::<Vec<_>>());
                 format!("{}({})", self.name(*k), a.join(", "))
@@ -639,29 +915,30 @@ impl Out<'_> {
             K::Mut(a) => self.place(a),
             K::Shape(v, _) | K::Tuple(v) => {
                 let a = self.many(&v.iter().collect::<Vec<_>>());
-                self.held(&e.ty, format!("{{ {} }}", a.join(", ")))
+                self.made(&e.ty, &a.join(", "))
             }
             K::List(v) if matches!(e.ty, Type::Array(..)) => {
                 let a = self.many(&v.iter().collect::<Vec<_>>());
-                self.held(&e.ty, format!("{{ {} }}", a.join(", ")))
+                self.made(&e.ty, &a.join(", "))
             }
             K::Fill(a, _) if matches!(e.ty, Type::Array(..)) => {
                 let Type::Array(_, n) = e.ty else { unreachable!() };
                 let v = self.val(a);
                 let v = if plain(a) { v } else { self.held(&a.ty, v) };
-                self.held(&e.ty, format!("{{ {} }}", vec![v; n].join(", ")))
+                self.made(&e.ty, &vec![v; n].join(", "))
             }
             K::Vec(v) => {
                 let a = self.many(&v.iter().collect::<Vec<_>>());
-                format!("float{}({})", v.len(), a.join(", "))
+                format!("{}{}({})", if self.web.is_some() { "vec" } else { "float" }, v.len(), a.join(", "))
             }
+            K::None if self.web.is_some() => self.zero(&e.ty),
             K::None => {
                 let t = self.ty(&e.ty);
                 format!("({t})0")
             }
             K::Some(a) => {
                 let v = self.val(a);
-                self.held(&e.ty, format!("{{ true, {v} }}"))
+                self.made(&e.ty, &format!("true, {v}"))
             }
             K::IsSome(a) => format!("{}.some", self.place(a)),
             K::If(..) if clamped(e).is_some() => {
@@ -683,20 +960,46 @@ impl Out<'_> {
                 self.into(Some(&n), e);
                 n
             }
+            K::At(..) if self.web.is_some() => self.place(e),
+            K::Len(a) if self.web.is_some() && matches!(a.ty, Type::List(_)) => format!("int(kin_word({}, 0))", self.place(a)),
+            K::Rng(a, b) if self.web.is_some() => {
+                let (a, b) = (self.wide(a), self.wide(b));
+                format!("kin_rng({a}, {b})")
+            }
+            K::Rand(a) if self.web.is_some() => {
+                let a = if let K::Mut(a) = &a.k { a } else { a };
+                match &a.k {
+                    K::Local(i) if self.web.as_ref().unwrap().rngs.contains(i) => format!("kin_rand({})", self.local(*i)),
+                    _ => self.no("it hands on what `rng` made; use it where it is made"),
+                }
+            }
             K::Lend(..) | K::Deref(_) | K::S(_) | K::Text(..) | K::Format(..) | K::Key(..) | K::Map(..) | K::At(..) | K::Slice(..) | K::List(_) | K::Fill(..) | K::Len(_) | K::Push(..) | K::Append(..) | K::Truncate(..) | K::Reverse(_) | K::SortBy(..) | K::Data(..) => self.no("it uses a list or a string"),
             K::Rng(..) | K::Rand(_) => self.no("it uses `rng`; hand the random numbers in"),
         }
     }
     fn math(&mut self, m: Math, v: &[E]) -> String {
         if let (Math::Powi, K::I(n @ 0..=16)) = (m, &bare(v.get(1).unwrap_or(&v[0])).k) {
-            return format!("kin_powi<{n}>({})", self.val(&v[0]));
+            let x = self.val(&v[0]);
+            return if self.web.is_some() { format!("kin_powi({x}, {n})") } else { format!("kin_powi<{n}>({x})") };
         }
-        if m == Math::Powi {
+        if m == Math::Powi && self.web.is_none() {
             return self.no("the second number of `powi` must be written there, from 0 to 16. For a computed one use `powf(x, f32(n))`");
         }
         let a = self.many(&v.iter().collect::<Vec<_>>());
         let (x, y) = (&a[0], a.get(1).map_or("", |s| s));
         let f = |n: &str| format!("{n}({})", a.join(", "));
+        if self.web.is_some() {
+            match m {
+                Math::Powi => return f("kin_powi"),
+                Math::Atan2 => return f("atan"),
+                Math::Fract => return format!("kin_fmod({x}, 1.0)"),
+                Math::Finite => return f("kin_finite"),
+                Math::FromBits => return format!("uintBitsToFloat({x})"),
+                Math::FloatBits => return format!("floatBitsToInt({x})"),
+                Math::ReverseBits => return self.no("the shaders of a page have no `reverse_bits`"),
+                _ => {}
+            }
+        }
         match m {
             Math::Sin => f("sin"),
             Math::Cos => f("cos"),

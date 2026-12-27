@@ -1,0 +1,60 @@
+// A sword slash of fire, again and again. Drag to turn it
+value AIM -> v2 { [0.5, 0.32] } // drag
+value LONG -> f32 { 3.6 } // 1 to 6
+value THICK -> f32 { 0.17 } // 0.04 to 0.3
+value WILD -> f32 { 0.55 } // 0 to 1.2
+value HOT -> v3 { [1.0, 0.5, 0.16] } // colour
+value ONCE -> f32 { 1.3 } // 0.5 to 3
+
+// A random number for each corner of a grid, made so that a shader can do it too
+value corner(x: f32, y: f32) -> f32 {
+    let k = sin(x * 127.1 + y * 311.7) * 43758.547;
+    k - floor(k)
+}
+value noise(x: f32, y: f32) -> f32 {
+    let (i, j) = (floor(x), floor(y));
+    let u = smoothstep(0.0, 1.0, x - i);
+    let v = smoothstep(0.0, 1.0, y - j);
+    lerp(lerp(corner(i, j), corner(i + 1.0, j), u), lerp(corner(i, j + 1.0), corner(i + 1.0, j + 1.0), u), v)
+}
+value flames(x: f32, y: f32) -> f32 { noise(x, y) * 0.5 + noise(x * 2.1, y * 2.1) * 0.3 + noise(x * 4.3, y * 4.3) * 0.2 }
+
+// Black, through the colour, to white
+value heat(k: f32) -> v3 {
+    let low = HOT * smoothstep(0.0, 0.6, k) * (0.25 + 0.75 * k);
+    low + [1.0, 0.8, 0.5] * smoothstep(0.55, 1.15, k)
+}
+
+value pixel(x: f32, y: f32, time: f32) -> v3 {
+    let t = time / ONCE - floor(time / ONCE);
+    // round the middle of the swing: how far out, and how far along
+    let turn = atan2(AIM.y, AIM.x);
+    let (a, b) = (x * cos(turn) + y * sin(turn), (y * cos(turn) - x * sin(turn)) * 1.35);
+    let out = sqrt(a * a + b * b);
+    let along = atan2(b, a) + 0.5 * LONG;
+    // the blade runs fast, then slows down
+    let blade = (1.0 - powf(1.0 - min(t * 1.7, 1.0), 3.0)) * (LONG + 0.3);
+    let behind = blade - along;
+    let age = clamp(behind / LONG, 0.0, 1.0);
+    // flames are pulled along the swing, and two sizes push each other around
+    let push = flames(along * 3.0 + time, out * 9.0 - time * 2.0) - 0.5;
+    let fire = flames(along * 4.0 + push * 2.0 + time * 2.0, out * 22.0 + push * 5.0 - time * 6.0);
+    // pointed where it starts and at the blade
+    let wide = THICK * smoothstep(0.0, 1.6, along) * smoothstep(0.0, 0.5, behind) * (0.75 + 0.5 * age);
+    let edge = 0.40 + 0.05 * age;
+    // 0 on the sharp outer edge, 1 on the inner end
+    let deep = (edge - out + (fire - 0.5) * WILD * 0.16 * (0.15 + age)) / max(wide, 0.004);
+    let sharp = smoothstep(-0.12, 0.02, deep) * (1.0 - smoothstep(0.1, 1.0, deep + (fire - 0.4) * WILD * 1.5));
+    let gone = clamp(1.2 - 0.8 * age - 1.6 * max(t - 0.4, 0.0) / 0.6, 0.0, 1.2);
+    let hole = smoothstep(0.0, 0.5, gone + (fire - 0.55) * 1.6);
+    let k = sharp * hole * (0.45 + 0.9 * gone) * (0.6 + 0.9 * fire) + 0.8 * sharp * exp(-abs(deep) * 9.0) * gone * gone;
+    let there = smoothstep(0.0, 0.03, wide);
+    let ends = smoothstep(-0.5, 0.6, behind) * smoothstep(-0.5, 0.8, along);
+    let glow = HOT * 0.22 * exp(-8.0 * abs(out - edge + 0.04)) * min(gone, 1.0) * ends;
+    let c = [0.02, 0.02, 0.03] + heat(there * clamp(k * 1.25, 0.0, 1.4)) + glow;
+    [min(c.x, 1.0), min(c.y, 1.0), min(c.z, 1.0)]
+}
+
+check the_edge_is_hotter_than_the_dark {
+    must length(heat(1.0)) > length(heat(0.2));
+}

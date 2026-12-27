@@ -341,6 +341,8 @@ pub enum S {
 #[derive(Clone, Debug)]
 pub struct Func {
     pub name: String,
+    /// It uses files or the clock, itself or through an act. Never kept in the store
+    pub act: bool,
     pub pos: Pos,
     pub params: Vec<(Id, bool)>,
     pub ret: Type,

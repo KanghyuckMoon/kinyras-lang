@@ -27,6 +27,8 @@ enum Bind {
 }
 
 struct Lambda {
+    /// Where it was written, files and the clock may be used
+    act: bool,
     params: Vec<Param>,
     typed: bool,
     ret: Option<Type>,
@@ -35,6 +37,7 @@ struct Lambda {
 }
 
 struct Sig {
+    act: bool,
     params: Vec<(Type, bool)>,
     ret: Type,
     inline: Option<Rc<Lambda>>,
@@ -53,6 +56,8 @@ pub struct Checker {
     /// Calls stay calls: for Rust that people go on to edit. A value that takes `any` is made once for each set of types
     plain: bool,
     made: std::cell::RefCell<Vec<Made>>,
+    /// Acts that take nothing, with the parameter that nobody sees
+    unseen: HashSet<usize>,
 }
 /// A value that takes `any`, for certain types
 struct Made {
@@ -65,6 +70,8 @@ struct Made {
 
 struct Fx<'a> {
     c: &'a Checker,
+    /// Files and the clock may be used here: in an `act` and in a check
+    act: bool,
     locals: Vec<Local>,
     pars: Vec<(Id, Id)>,
     could: Vec<Id>,
@@ -123,11 +130,14 @@ fn size(b: &Block) -> usize {
 
 /// `lines` keeps where each line came from, for `kin slow`
 pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<Program, Vec<Fail>> {
-    let mut c = Checker { shapes: Vec::new(), shape_ix: HashMap::new(), sigs: Vec::new(), index: HashMap::new(), zero: HashMap::new(), lines, plain, made: Default::default() };
+    let mut c = Checker { shapes: Vec::new(), shape_ix: HashMap::new(), sigs: Vec::new(), index: HashMap::new(), zero: HashMap::new(), lines, plain, made: Default::default(), unseen: HashSet::new() };
     // every shape for files can be read, which gives `T!`. A default of such a shape is a value of its own, so that reading and writing can use it
     let text = || Ty::Name("str".into());
     let mut more: Vec<Decl> = crate::text::PARSED.iter().chain(&["str"]).chain(files.iter().flat_map(|f| &f.1).any(|d| d.name == "Json").then_some(&"Json")).map(|t| tried(Pos::default(), Ty::Name((*t).into()), text())).collect();
     more.push(tried(Pos::default(), Ty::Tuple(Vec::new()), text()));
+    // what files give
+    let name = |n: &str| Box::new(Ty::Name(n.into()));
+    more.extend([Ty::List(name("u8")), Ty::List(name("str")), Ty::Opt(name("str"))].map(|t| tried(Pos::default(), t, text())));
     for d in files.iter().flat_map(|f| &f.1) {
         if is_tried(&d.name) {
             more.push(d.clone());
@@ -139,7 +149,7 @@ pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<P
         if let What::Shape(f) = &d.what {
             for (p, e) in f {
                 let Some(e) = e else { continue };
-                let v = Value { params: Vec::new(), ret: Some(p.ty.clone()), life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: Some(Block { stmts: Vec::new(), last: Some(Box::new(e.clone())) }), same: None, same_said: true };
+                let v = Value { act: false, params: Vec::new(), ret: Some(p.ty.clone()), life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: Some(Block { stmts: Vec::new(), last: Some(Box::new(e.clone())) }), same: None, same_said: true };
                 more.push(Decl { pos: d.pos, name: format!("{}.{}", d.name, p.name), what: What::Value(v), data: None, rust: None });
             }
         }
@@ -303,11 +313,15 @@ pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<P
                             c.zero.insert(k, true);
                         }
                     }
-                    let small = !out && !v.kept && v.places.is_none() && !v.params.is_empty() && body.is_some_and(|b| open || !plain && size(b) < 60) && !name.contains('.');
+                    // an act stays a call, so that exported Rust shows where files are used
+                    let small = !out && (open || !v.act) && !v.kept && v.places.is_none() && !v.params.is_empty() && body.is_some_and(|b| open || !plain && size(b) < 60) && !name.contains('.');
                     let inline = small.then(|| {
-                        Rc::new(Lambda { params: v.params.clone(), typed: true, ret: v.ret.as_ref().is_some_and(|t| *t != Ty::Name("any".into())).then(|| ret.clone()), body: Expr { pos: d.pos, kind: Kind::Block(body.unwrap().clone()) }, scope: Vec::new() })
+                        Rc::new(Lambda { act: v.act, params: v.params.clone(), typed: true, ret: v.ret.as_ref().is_some_and(|t| *t != Ty::Name("any".into())).then(|| ret.clone()), body: Expr { pos: d.pos, kind: Kind::Block(body.unwrap().clone()) }, scope: Vec::new() })
                     });
-                    c.sigs.push(Sig { params: params.clone(), ret: ret.clone(), inline, constant });
+                    c.sigs.push(Sig { act: v.act, params: params.clone(), ret: ret.clone(), inline, constant });
+                    if v.params.first().is_some_and(|p| p.name == crate::syntax::UNSEEN) {
+                        c.unseen.insert(k);
+                    }
                     if out {
                         outside.insert(k, name.clone());
                     }
@@ -316,7 +330,7 @@ pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<P
             }
             What::Check(b) => {
                 let k = c.sigs.len();
-                c.sigs.push(Sig { params: Vec::new(), ret: Type::Unit, inline: None, constant: None });
+                c.sigs.push(Sig { act: false, params: Vec::new(), ret: Type::Unit, inline: None, constant: None });
                 checks.push((d.name.clone(), k));
                 bodies.push((k, d, Some(b), Vec::new()));
             }
@@ -334,7 +348,7 @@ pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<P
             Ok(f) => funcs.push(f),
             Err(e) => {
                 bad.push(e);
-                funcs.push(Func { name: d.name.clone(), pos: d.pos, params: Vec::new(), ret: Type::Unit, kept: false, places: None, locals: Vec::new(), pars: Vec::new(), could: Vec::new(), unroll: Vec::new(), body: None });
+                funcs.push(Func { name: d.name.clone(), act: false, pos: d.pos, params: Vec::new(), ret: Type::Unit, kept: false, places: None, locals: Vec::new(), pars: Vec::new(), could: Vec::new(), unroll: Vec::new(), body: None });
             }
         }
     }
@@ -343,8 +357,8 @@ pub fn program(files: &[(u16, Vec<Decl>)], lines: bool, plain: bool) -> Result<P
     while bad.is_empty() && k < c.made.borrow().len() {
         let (name, of, l, params, ret) = { let m = &c.made.borrow()[k]; (m.name.clone(), m.of.clone(), m.lambda.clone(), m.params.clone(), m.ret.clone()) };
         let Kind::Block(body) = &l.body.kind else { unreachable!() };
-        c.sigs.push(Sig { params: params.iter().map(|t| (t.clone(), false)).collect(), ret, inline: None, constant: None });
-        let d = Decl { pos: l.body.pos, name: of, what: What::Value(Value { params: l.params.clone(), ret: None, life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: None, same: None, same_said: true }), data: None, rust: None };
+        c.sigs.push(Sig { act: l.act, params: params.iter().map(|t| (t.clone(), false)).collect(), ret, inline: None, constant: None });
+        let d = Decl { pos: l.body.pos, name: of, what: What::Value(Value { act: l.act, params: l.params.clone(), ret: None, life: "store".into(), kept: false, places: None, reads: Vec::new(), truth: None, same: None, same_said: true }), data: None, rust: None };
         match c.func(known + k, &d, Some(body), Vec::new()) {
             Ok(f) => funcs.push(f),
             Err(e) => bad.push(e),
@@ -550,9 +564,18 @@ impl Checker {
             },
         })
     }
+    /// Whether it uses files or the clock, itself or through an act
+    fn acts(&self, e: &E) -> bool {
+        let mut x = false;
+        each(e, &mut |e| x |= self.act(e));
+        x
+    }
+    fn act(&self, e: &E) -> bool {
+        matches!(&e.k, K::Text(n, _) if crate::text::OPS[*n].act) || matches!(&e.k, K::Call(k, _) if self.sigs.get(*k).is_some_and(|s| s.act))
+    }
     fn func(&self, k: usize, d: &Decl, body: Option<&Block>, reads: Vec<String>) -> R<Func> {
         let sig = &self.sigs[k];
-        let mut f = Fx { c: self, locals: Vec::new(), pars: Vec::new(), could: Vec::new(), unroll: Vec::new(), scope: Vec::new(), ret: sig.ret.clone(), exits: Vec::new(), labels: 0, depth: 0, way: false, reads: (!reads.is_empty()).then_some(reads), name: d.name.clone() };
+        let mut f = Fx { c: self, act: sig.act || matches!(d.what, What::Check(_)), locals: Vec::new(), pars: Vec::new(), could: Vec::new(), unroll: Vec::new(), scope: Vec::new(), ret: sig.ret.clone(), exits: Vec::new(), labels: 0, depth: 0, way: false, reads: (!reads.is_empty()).then_some(reads), name: d.name.clone() };
         let mut params = Vec::new();
         if let What::Value(v) = &d.what {
             for (p, (t, inout)) in v.params.iter().zip(&sig.params) {
@@ -580,6 +603,11 @@ impl Checker {
             }
         };
         let (kept, places) = if let What::Value(v) = &d.what { (v.kept, v.places) } else { (false, None) };
+        if sig.act && (kept || places.is_some()) {
+            return Err(Fail::new(d.pos, "K041", format!("`{}` cannot remember its answers", d.name), "it is an act: files and the clock may say something else the next time", "remove `kept`, or put the computation in a value of its own and keep that"));
+        }
+        // a check that uses files is run every time
+        let act = sig.act || body.as_ref().is_some_and(|b| self.acts(b));
         if let Some(n) = places {
             let no = |why: &str, fix: &str| Err(Fail::new(d.pos, "K041", format!("`{}` cannot remember its answers", d.name), why, fix));
             if !(1..=1 << 24).contains(&n) {
@@ -592,7 +620,7 @@ impl Checker {
                 return no("an answer is looked up by the arguments, and must be the only thing the value gives", "take what it needs as plain parameters and return the answer");
             }
         }
-        Ok(Func { name: d.name.clone(), pos: d.pos, params, ret: sig.ret.clone(), kept, places, locals: f.locals, pars: f.pars, could: f.could, unroll: f.unroll, body })
+        Ok(Func { name: d.name.clone(), act, pos: d.pos, params, ret: sig.ret.clone(), kept, places, locals: f.locals, pars: f.pars, could: f.could, unroll: f.unroll, body })
     }
 }
 
@@ -1724,7 +1752,7 @@ impl Fx<'_> {
         match &s.kind {
             Do::Let(p, var, t, e) => {
                 if let (Kind::Lambda(v, body), Pat::Name(n)) = (&e.kind, p) {
-                    let l = Lambda { params: v.iter().map(|n| Param { name: n.clone(), ty: Ty::Name("any".into()), inout: false }).collect(), typed: false, ret: None, body: (**body).clone(), scope: self.scope.clone() };
+                    let l = Lambda { act: self.act, params: v.iter().map(|n| Param { name: n.clone(), ty: Ty::Name("any".into()), inout: false }).collect(), typed: false, ret: None, body: (**body).clone(), scope: self.scope.clone() };
                     self.scope.push((n.clone(), Bind::Lambda(Rc::new(l))));
                     return Ok(false);
                 }
@@ -2142,12 +2170,16 @@ impl Fx<'_> {
             return self.arrayed(t, acc, out, l.par, pos);
         }
         let Some(S::Range(i, _, _, b)) = out.last() else { unreachable!() };
-        if self.c.lines && !l.par && g == Gather::List && self.outer(b, acc).is_none() {
+        let acts = (l.par || self.c.lines) && self.c.acts(&E::new(Type::Unit, K::Block(None, b.clone(), None)));
+        if self.c.lines && !l.par && !acts && g == Gather::List && self.outer(b, acc).is_none() {
             self.could.push(*i);
         }
         if l.par {
             if let (Gather::List, Some(n)) = (g, self.outer(b, acc)) {
                 return Err(Fail::new(pos, "K040", format!("`for par` {n}"), "the items are computed at the same time, so one must not depend on what another did", "give back what the item adds, and put it together after the loop"));
+            }
+            if acts {
+                return Err(Fail::new(pos, "K040", "`for par` uses files or the clock", "the items are computed at the same time, in no order, and an act may depend on what another did", "read everything first with a plain loop, compute with `for par`, then write"));
             }
             if g != Gather::List {
                 return Err(Fail::new(pos, "K040", "`for par` only makes lists", "adding up at the same time would depend on the order", "make a list with [for par ..], then gather it with a plain for"));
@@ -2230,6 +2262,9 @@ impl Fx<'_> {
     }
     /// Inlines the body at the call
     fn inline(&mut self, l: &Rc<Lambda>, name: &str, args: &[Expr], pos: Pos) -> R<E> {
+        if l.act && l.typed {
+            self.may(name, pos)?;
+        }
         if args.len() != l.params.len() {
             return Err(Fail::new(pos, "K036", format!("`{name}` is given {} argument(s)", args.len()), format!("it takes {}: {}", l.params.len(), l.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ")), "match the count"));
         }
@@ -2264,7 +2299,7 @@ impl Fx<'_> {
                 continue;
             }
             if let Kind::Lambda(v, body) = &a.kind {
-                let l = Lambda { params: v.iter().map(|n| Param { name: n.clone(), ty: Ty::Name("any".into()), inout: false }).collect(), typed: false, ret: None, body: (**body).clone(), scope: self.scope.clone() };
+                let l = Lambda { act: self.act, params: v.iter().map(|n| Param { name: n.clone(), ty: Ty::Name("any".into()), inout: false }).collect(), typed: false, ret: None, body: (**body).clone(), scope: self.scope.clone() };
                 inner.push((p.name.clone(), Bind::Lambda(Rc::new(l))));
                 continue;
             }
@@ -2305,7 +2340,14 @@ impl Fx<'_> {
         self.labels += 1;
         self.exits.push((label, l.ret.clone()));
         self.depth += 1;
+        // a value stays one inside an act, and a |x| expression may do what the place where it was written may
+        let act = std::mem::replace(&mut self.act, l.act);
+        let by = l.typed.then(|| std::mem::replace(&mut self.name, name.into()));
         let v = self.held(&l.body, l.ret.as_ref());
+        self.act = act;
+        if let Some(n) = by {
+            self.name = n;
+        }
         self.depth -= 1;
         let (_, left) = self.exits.pop().unwrap();
         self.scope = outer;
@@ -2419,8 +2461,22 @@ impl Fx<'_> {
         }
         self.builtin(f, args, pos, want)
     }
+    /// Whether files and the clock may be used here
+    fn may(&self, f: &str, pos: Pos) -> R<()> {
+        if self.act {
+            return Ok(());
+        }
+        Err(Fail::new(pos, "K057", format!("`{}` is a value, and `{f}` uses something outside the program", self.name), "a value gives the same answer for the same arguments, so that it can be kept, skipped and played back. Files and the clock may only be used in an act", format!("write `act {}(..)`, or read first in an act and give what was read to the value", self.name)))
+    }
     fn invoke(&mut self, k: usize, f: &str, args: &[Expr], pos: Pos) -> R<E> {
-        let (params, ret) = (self.c.sigs[k].params.clone(), self.c.sigs[k].ret.clone());
+        let (mut params, ret) = (self.c.sigs[k].params.clone(), self.c.sigs[k].ret.clone());
+        if self.c.sigs[k].act {
+            self.may(f, pos)?;
+        }
+        let unseen = self.c.unseen.contains(&k);
+        if unseen {
+            params.clear();
+        }
         if args.len() != params.len() {
             let say: Vec<String> = params.iter().map(|p| format!("{}{}", if p.1 { "&mut " } else { "" }, self.say(&p.0))).collect();
             return Err(Fail::new(pos, "K036", format!("`{f}` is given {} argument(s)", args.len()), format!("it takes {}: {}", params.len(), say.join(", ")), "match the count"));
@@ -2437,6 +2493,9 @@ impl Fx<'_> {
                 let e = self.expr(a, Some(t))?;
                 self.fit(e, t, a.pos)?
             });
+        }
+        if unseen {
+            v.push(E::new(Type::Int, K::I(0)));
         }
         Ok(E::new(ret, K::Call(k, v)))
     }
@@ -3056,11 +3115,16 @@ impl Fx<'_> {
     /// Something a string can do. `first` is the first argument, if it was looked at already
     fn text(&mut self, n: usize, mut first: Option<E>, args: &[Expr], pos: Pos) -> R<E> {
         let o = &crate::text::OPS[n];
+        if o.act {
+            self.may(o.name, pos)?;
+        }
         let ty = |s: &str| {
             let one = |s: &str| match s {
                 "str" => Type::Str,
                 "int" => Type::Int,
                 "bool" => Type::Bool,
+                "f64" => Type::F64,
+                "()" => Type::Unit,
                 "(str, str)" => Type::Tuple(vec![Type::Str, Type::Str]),
                 "[str]" => Type::List(Box::new(Type::Str)),
                 "[u8]" => Type::List(Box::new(Type::Small(Small::U8))),

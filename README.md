@@ -8,6 +8,8 @@ Kinyras is a language for developing heavy computations: geometry, simulation, p
 and the checks answer right away, because nothing is built and only what the edit touched is computed again. When it
 works, `kin rust` writes it as Rust that you can keep and edit, and `kin slang` writes formulas as shader code.
 
+**[Try it in your browser](https://moonswork.stream/play/)**, with nothing to install.
+
 - **No build step.** Source goes straight to machine code in milliseconds.
 - **Only what changed is computed again.** Results are kept between runs. After an edit, Kinyras reruns the steps whose
   code or input really changed, and stops as soon as a result comes out the same as before.
@@ -182,10 +184,10 @@ What it costs:
 ## What is missing
 
 - Recursion, generics, methods of your own, and modules
-- Files, the time, the network, graphics, windows: values in, values out (JSON and TOML text can be read and written, also
-  without a known shape). The rest has to come from a host program written in Rust
+- The network, other programs, graphics, windows. Files and the clock are there (`act`), and JSON and TOML text can be read and
+  written, also without a known shape. The rest has to come from a host program written in Rust
 - Compute on the GPU by itself. Formulas can be exported to Slang for a shader, but buffers, textures and the start of the work
-  are written in Slang by hand
+  are written in Slang by hand. In a web page, a picture can be exported whole as a WebGL 2 shader ([`web`](web))
 - Checking of physical units
 - An optimising release build of its own. The way to ship is to export Rust
 - Editor support, a debugger, a package manager
@@ -207,8 +209,11 @@ up, from an afternoon to a month. [CONTRIBUTING.md](CONTRIBUTING.md) says how ch
 `syntax.rs` reads the text, `check.rs` resolves names and types into the tree in `tir.rs`, and `jit.rs` turns that into
 machine code with [Cranelift](https://cranelift.dev). `key.rs` gives every step a key made from its code, `memo.rs`
 decides what to run again, and `store.rs` keeps results on disk. `rust_out.rs` writes Rust, `plain.rs` makes it pleasant to read, and `slang_out.rs` writes Slang. `rt.rs` holds what machine
-code calls while running, `par.rs` spreads `for par` over the cores, `text.rs` holds strings and maps, `lend.rs` refuses what outlives its borrower, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
+code calls while running, `par.rs` spreads `for par` over the cores, `text.rs` holds strings and maps, `files.rs` reaches files and the clock, `lend.rs` refuses what outlives its borrower, `data.rs` converts to and from JSON, `run.rs` ties it together, and `std.kin` is the small
 standard library.
+
+[`web`](web) builds the compiler for a web page, with nothing to install for the reader: there `wasm.rs` takes the place of the
+machine code and writes WebAssembly. The [playground](https://moonswork.stream/play/) runs on it.
 
 [`from-rust`](from-rust) is a program of its own: it turns existing Rust into Kinyras and compares the answers of both.
 

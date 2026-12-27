@@ -105,7 +105,7 @@ pub unsafe fn from_json(t: &Type, w: &World, j: &J, p: *mut u8, at: &str) -> Res
                 for (i, x) in a.iter().enumerate() {
                     from_json(e, w, x, q.add(i * s), &format!("{at}[{i}]"))?;
                 }
-                p.cast::<List>().write_unaligned(List { ptr: q, len: a.len() as i64, cap: a.len() as i64 });
+                p.cast::<List>().write_unaligned(List::new(q, a.len() as i64, a.len() as i64));
             }
             Type::Array(e, n) => {
                 let a = j.as_array().filter(|a| a.len() == *n).ok_or(format!("{at}: expected {n} items"))?;

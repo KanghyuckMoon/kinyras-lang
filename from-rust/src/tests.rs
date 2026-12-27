@@ -86,6 +86,29 @@ fn json_and_what_borrows_give_the_same() {
     let deps = format!("{ONE}serde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = {{ version = \"1\", features = [\"float_roundtrip\"] }}\n");
     all_the_same("loose", &deps, include_str!("../shadow/loose.rs"));
 }
+#[test]
+fn paths_and_durations_give_the_same() {
+    all_the_same("paths", ONE, include_str!("../shadow/paths.rs"));
+}
+/// Rust cuts and compares paths by their names, a string by its letters
+#[test]
+fn a_path_is_not_cut_like_a_string() {
+    let w = world("cut", "use std::path::Path;\npub fn rel(p: &Path, root: &Path) -> String { p.strip_prefix(root).unwrap_or(p).display().to_string() }\npub fn below(p: &Path, root: &Path) -> bool { p.starts_with(root) }\npub fn same(p: &Path, q: &Path) -> bool { p == q }\npub fn order(m: &std::collections::BTreeMap<std::path::PathBuf, f32>) -> usize { m.len() }\n");
+    for name in ["rel", "below", "same", "order"] {
+        assert!(text(&w, name).is_none(), "{name}");
+    }
+}
+#[test]
+fn files_and_time_become_acts() {
+    let w = world("files", include_str!("../shadow/files.rs"));
+    let p = Program::make(&Types::new(&w), false);
+    let left: Vec<String> = (0..w.items.len()).filter(|i| !p.kept.contains(i)).map(|i| format!("{}: {:?} {:?} {}", w.items[i].name, p.done[i].gaps, p.out.get(&i), p.done[i].text)).collect();
+    assert!(left.is_empty(), "{}", left.join("\n"));
+    for name in ["load", "keep", "timed", "through", "clean", "stamp", "fresh"] {
+        assert!(text(&w, name).unwrap().contains(&format!("act {name}(")), "{name}");
+    }
+    assert!(text(&w, "words").unwrap().starts_with("value "));
+}
 fn all_the_same(what: &str, toml: &str, code: &str) {
     let dir = std::env::temp_dir().join(format!("kin-from-rust-{}-{what}", std::process::id()));
     let (root, copy) = (dir.join("root"), dir.join("copy"));

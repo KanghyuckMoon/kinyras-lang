@@ -1,0 +1,66 @@
+// Files, the clock and paths. Only an `act` and a check may use them.
+value Note as data { title: str, words: int, tags: [str] = [], }
+
+value parsed(text: str) -> Note! { read_json(text) }
+// computing stays apart from reading
+value counted(text: str) -> Note {
+    Note { title: first(for l in lines(text) { l }) ?? "", words: len(split_whitespace(text)) }
+}
+act load(path: str) -> Note! { parsed(read_text(path)?).map_err(|e| format!("{path}: {e}")) }
+act keep(path: str, n: Note) -> ()! { save_text(path, write_json_pretty(n)) }
+// a folder of its own for one check
+act room(name: str) -> str! {
+    let dir = path_join(temp_folder(), format!("kin-files-{name}-{}-{}", process_id(), unix_nanos()));
+    make_folder(dir)?;
+    Ok(dir)
+}
+act each_line(path: str, to: any) -> any { [for l in lines(match find_text(path) { Ok(Some(t)) => t, _ => "" }) { to(l) }] }
+
+act round_trip(dir: str) -> Note! {
+    let (raw, made) = (path_join(dir, "raw.txt"), path_join(dir, "note.json"));
+    write_text(raw, "a title\nand four words more\n")?;
+    append_text(raw, "é\n")?;
+    keep(made, counted(read_text(raw)?))?;
+    load(made)
+}
+check a_file_is_written_and_read {
+    let dir = unwrap(room("trip"));
+    must round_trip(dir) == Ok(Note { title: "a title", words: 7 });
+    must list_folder(dir) == Ok(["note.json", "raw.txt"]), "nothing is left beside a saved file";
+    must read_bytes(path_join(dir, "raw.txt")).map_err(|e| "").is_ok();
+    must file_size(path_join(dir, "raw.txt")) == Ok(31);
+    must each_line(path_join(dir, "raw.txt"), |l| len(l)) == [7, 19, 2];
+    must remove_folder(dir) == Ok(true) && remove_folder(dir) == Ok(false);
+}
+check why_a_file_cannot_be_used {
+    let dir = unwrap(room("why"));
+    let at = path_join(dir, "x");
+    must read_text(at) == Err(format!("{at}: no such file or folder"));
+    must find_text(at) == Ok(None) && remove_file(at) == Ok(false);
+    must read_text(dir) == Err(format!("{dir}: is a folder")) && save_text(dir, "") == Err(format!("{dir}: is a folder"));
+    must write_text(path_join(at, "y"), "").is_err() && save_text(path_join(at, "y"), "").is_err();
+    must write_bytes(at, [97, 98, 255, 99]) == Ok(());
+    must read_text(at) == Err(format!("{at}: not UTF-8 text at byte 2"));
+    must read_bytes(at) == Ok([97, 98, 255, 99]);
+    must load(at).is_err() && list_folder(path_join(dir, "z")).is_err();
+    must create_text(at, "") == Ok(false) && create_text(path_join(dir, "new"), "1") == Ok(true);
+    must copy_file(at, path_join(dir, "b")) == Ok(()) && move_file(path_join(dir, "b"), path_join(dir, "c")) == Ok(());
+    must move_file(path_join(dir, "b"), at) == Err(format!("{}: no such file or folder", path_join(dir, "b")));
+    must is_file(at) && !is_folder(at) && is_folder(dir) && !is_file(path_join(dir, "b"));
+    let _ = remove_folder(dir);
+}
+check the_clock {
+    let (a, w) = (clock(), unix_nanos());
+    sleep(0.01);
+    must clock() - a >= 0.01 && unix_nanos() > w;
+    must w > 1700000000000000000;
+    must env_var("KIN_NO_SUCH_NAME").is_none() && process_id() > 0;
+}
+check paths_are_text {
+    must path_join("a/b", "c.txt") == "a/b/c.txt" && path_join("a/", "c") == "a/c" && path_join("", "c") == "c";
+    must path_join("a", "/c") == "/c" && path_join("a", "C:\\c") == "C:\\c";
+    must path_folder("a/b/c.txt") == "a/b" && path_folder("c") == "" && path_folder("/c") == "/" && path_folder("C:\\c") == "C:\\";
+    must path_name("a\\b/c.tar.gz") == "c.tar.gz" && path_name("a/b/") == "b" && path_name("..") == "" && path_name("/") == "";
+    must path_stem("a/c.tar.gz") == "c.tar" && path_stem(".gitignore") == ".gitignore";
+    must path_ending("a/c.tar.gz") == "gz" && path_ending(".gitignore") == "" && path_ending("a.b/c") == "";
+}

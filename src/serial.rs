@@ -411,7 +411,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
         let parts: Vec<&Type> = match at.t {
             Type::List(e) | Type::Map(e, _) => {
                 let n = size(e, shapes);
-                let mut x = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+                let mut x = List::new(std::ptr::null_mut(), 0, 0);
                 loop {
                     // an item is made in its place, or nowhere
                     if x.len == x.cap {
@@ -442,7 +442,7 @@ impl<'de> Visitor<'de> for Whole<'_> {
         let at = self.0;
         let Type::Map(k, v) = at.t else { return Err(A::Error::invalid_type(Unexpected::Map, &self)) };
         let (ks, n) = (size(k, &at.w.shapes), size(k, &at.w.shapes) + size(v, &at.w.shapes));
-        let mut x = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+        let mut x = List::new(std::ptr::null_mut(), 0, 0);
         loop {
             if x.len == x.cap {
                 rt::grow(&mut x, n as i64, x.len + 1);

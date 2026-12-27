@@ -8,6 +8,8 @@ Work that is ready to be picked up. Say in an issue that you are on it, so that 
   contacts, image filters, path finding, puzzles.
 - **Read the manual as a newcomer.** What did you have to read twice in [docs/LANGUAGE.md](docs/LANGUAGE.md)?
 - **Run it on macOS.** Nobody has. Does `cargo test --release` pass on Apple silicon?
+- **Open the [playground](https://moonswork.stream/play/) on a phone, in Safari or in Firefox** and say what breaks. It was only tried in
+  Chromium.
 - **Run `examples/compare.sh`** on your machine and post the table with the processor's name, above all where Kinyras loses.
 
 ## An afternoon or a weekend

@@ -97,7 +97,7 @@ const BUILTIN: &[&str] = &[
     "trim", "trim_start", "trim_end", "starts_with", "ends_with", "find", "rfind", "split", "split_whitespace", "lines", "chars", "bytes", "split_once", "rsplit_once", "strip_prefix", "strip_suffix", "replace", "repeat", "join",
     "to_lowercase", "to_uppercase", "to_ascii_lowercase", "to_ascii_uppercase", "from_utf8", "char", "code", "is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace", "is_uppercase", "is_lowercase", "is_ascii_alphabetic",
     "is_ascii_alphanumeric", "is_ascii_digit", "is_ascii_hexdigit", "is_ascii_uppercase", "is_ascii_lowercase", "is_ascii_punctuation", "read_json", "read_toml", "write_json", "write_json_pretty", "write_toml",
-    "value", "way", "check", "var", "must", "par", "for", "match", "matches", "in", "truth", "same", "reads", "outside", "kept", "store", "tick", "frame", "copy", "clone",
+    "value", "act", "way", "check", "var", "must", "par", "for", "match", "matches", "in", "truth", "same", "reads", "outside", "kept", "store", "tick", "frame", "copy", "clone",
 ];
 
 /// Writes the item. `f64s` reads open decimals as f64, for a second try
@@ -122,7 +122,7 @@ pub fn item(ts: &Types, id: Id, f64s: bool) -> Done {
             grew: false,
             last,
             f64s,
-            taken: BUILTIN.iter().map(|s| s.to_string()).collect(),
+            taken: BUILTIN.iter().copied().chain(kinyras::text::OPS.iter().map(|o| o.name)).map(String::from).collect(),
             fresh: 0,
             inner: 0,
             lines: &lines,
@@ -293,7 +293,7 @@ impl<'a> Tx<'a> {
             Ty::Int(_) => t.narrow().map_or("int", |n| n.0).into(),
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
-            Ty::Str | Ty::Char => "str".into(),
+            Ty::Str | Ty::Char | Ty::Path => "str".into(),
             Ty::Json => "Json".into(),
             Ty::Map(k, v) => format!("map<{}, {}>", self.say(k), self.say(v)),
             Ty::Set(k) => format!("set<{}>", self.say(k)),
@@ -892,7 +892,7 @@ impl<'a> Tx<'a> {
             Ty::F32 => "0.0".into(),
             Ty::F64 => "f64(0.0)".into(),
             Ty::Vec(_, n) => format!("[{}]", vec!["0.0"; *n].join(", ")),
-            Ty::Str => "\"\"".into(),
+            Ty::Str | Ty::Path => "\"\"".into(),
             Ty::Json => "Json::Null".into(),
             Ty::Map(..) => "map()".into(),
             Ty::Set(_) => "set()".into(),
@@ -1398,6 +1398,9 @@ impl<'a> Tx<'a> {
             return self.own("the operator of a number and a struct", b.span());
         }
         // text + number is not there
+        if compare && (l.t == Ty::Path || r.t == Ty::Path) {
+            return self.own("comparing paths", b.span());
+        }
         if (l.t == Ty::Str || r.t == Ty::Str) && !compare {
             if set {
                 return X::new(format!("push(&mut {}, {})", l.s, r.s), Ty::Unit);
@@ -1476,7 +1479,8 @@ impl<'a> Tx<'a> {
             (Ty::Bool | Ty::F32 | Ty::F64, Ty::Int(_)) if to.narrow().is_some() => format!("{}({})", to.narrow().unwrap().0, x.s),
             (Ty::F64 | Ty::Int(_), Ty::F32) => format!("f32({})", x.s),
             (Ty::F32 | Ty::Int(_), Ty::F64) => format!("f64({})", x.s),
-            (Ty::Char, Ty::Char) | (Ty::Str, Ty::Str) => return x,
+            (Ty::Char, Ty::Char) | (Ty::Str, Ty::Str) | (Ty::Path, Ty::Path) => return x,
+            (Ty::Str, Ty::Path) => return X { t: Ty::Path, ..x },
             (Ty::Char, Ty::Str) => return X { t: Ty::Str, ..x },
             (Ty::Char, Ty::Int(_)) => match to.narrow() {
                 Some((n, _)) => format!("{n}(code({}))", x.s),
@@ -2058,6 +2062,9 @@ impl<'a> Tx<'a> {
             return self.own(format!("the function {last}"), c.span());
         }
         let ty = n[n.len() - 2].as_str();
+        if let Some(x) = self.files_call(ty, last, c) {
+            return x;
+        }
         match (ty, last) {
             ("Vec", "new" | "with_capacity") => X::new("[]", want.filter(|t| matches!(t, Ty::List(_))).cloned().unwrap_or(Ty::List(Box::new(Ty::Unknown)))),
             ("String", "new" | "with_capacity") => X::new("\"\"", Ty::Str),
@@ -2162,7 +2169,8 @@ impl<'a> Tx<'a> {
             ("Box" | "Rc" | "RefCell" | "Cell" | "Cow", _) => self.gap("Box, Rc, Cell", c.span()),
             ("HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap", _) => self.gap("maps", c.span()),
             ("Arc" | "Mutex" | "RwLock" | "thread" | "AtomicUsize" | "AtomicU64" | "AtomicU32" | "AtomicBool", _) => self.gap("threads and shared state", c.span()),
-            ("Path" | "PathBuf" | "fs" | "File" | "Instant" | "env" | "process", _) => self.gap("files, processes, time", c.span()),
+            ("fs" | "SystemTime", _) => self.own(format!("the function {}", n.join("::")), c.span()),
+            ("Path" | "PathBuf" | "File" | "Instant" | "env" | "process", _) => self.gap("open files, processes, streams", c.span()),
             _ => self.own(format!("the function {}", n.join("::")), c.span()),
         }
     }
@@ -2186,6 +2194,9 @@ impl<'a> Tx<'a> {
             }
             let c = v.join(" && ");
             return if head.is_empty() { X { s: c, t: Ty::Bool, p: 4 } } else { X::new(format!("{{ let {k} = {head}; {c} }}"), Ty::Bool) };
+        }
+        if let Some(x) = self.since_1970(m) {
+            return x;
         }
         if crate::iter::is_iter(&m.receiver) {
             return self.consume(m, want);
@@ -2336,7 +2347,7 @@ impl<'a> Tx<'a> {
                 let to = if let Expr::Reference(r) = to { *r.expr } else { to };
                 let t = self.e(&to, None).t;
                 if t != Ty::Str {
-                    return if self.last { self.gap("files, processes, time", m.span()) } else { X::new("?", Ty::Unknown) };
+                    return if self.last { self.gap("open files, processes, streams", m.span()) } else { X::new("?", Ty::Unknown) };
                 }
                 let p = self.arg(&to, &Ty::Str, true);
                 let mut x = if rest.is_empty() { X::new("\"\"", Ty::Str) } else { self.written(rest, m.span()) };
@@ -2379,7 +2390,7 @@ impl<'a> Tx<'a> {
                 let v = std::mem::replace(&mut self.pre, old).unwrap();
                 X::new(format!("if !({c}) {{\n{}\nreturn Err({}); }}", v.join("\n"), x.s), Ty::Unit)
             }
-            "include_str" | "include_bytes" | "env" | "option_env" => self.gap("files, processes, time", m.span()),
+            "include_str" | "include_bytes" | "env" | "option_env" => self.gap("open files, processes, streams", m.span()),
             _ => {
                 let made = self.ts.w.rules[self.ts.w.items[self.id].file].unfold(&n, m.tokens.clone());
                 match made.and_then(|t| syn::parse2::<Expr>(t).ok()) {
@@ -2588,5 +2599,5 @@ fn constant(v: &[String], f64s: bool, want: Option<&Ty>) -> Option<X> {
 
 /// Whether a name belongs to the language
 pub fn taken(n: &str) -> bool {
-    BUILTIN.contains(&n)
+    BUILTIN.contains(&n) || kinyras::text::OPS.iter().any(|o| o.name == n)
 }

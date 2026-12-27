@@ -583,7 +583,7 @@ impl Tx<'_> {
                     }
                 }
                 Ty::Shape(_) => _ = self.gap("traits", s),
-                Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Char => {}
+                Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Char | Ty::Path => {}
                 _ => _ = self.own("this value in format!", s),
             }
         }

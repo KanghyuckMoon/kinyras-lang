@@ -10,8 +10,16 @@ use std::sync::{Condvar, Mutex};
 #[derive(Clone, Copy)]
 pub struct List {
     pub ptr: *mut u8,
+    /// Machine code takes 8 bytes for a place everywhere
+    #[cfg(target_pointer_width = "32")]
+    above: u32,
     pub len: i64,
     pub cap: i64,
+}
+impl List {
+    pub fn new(ptr: *mut u8, len: i64, cap: i64) -> List {
+        List { ptr, #[cfg(target_pointer_width = "32")] above: 0, len, cap }
+    }
 }
 pub const LIST: usize = 24;
 
@@ -47,6 +55,8 @@ const BLOCK: usize = 1 << 20;
 pub const STACK: usize = 64 << 20;
 thread_local! {
     static ARENA: RefCell<Arena> = const { RefCell::new(Arena::new()) };
+    #[cfg(target_family = "wasm")]
+    static KEPT: RefCell<Arena> = const { RefCell::new(Arena::new()) };
     static KEEP: Cell<bool> = const { Cell::new(false) };
     static OUT: RefCell<Option<std::sync::mpsc::Sender<Failure>>> = const { RefCell::new(None) };
     static MAKING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -62,6 +72,14 @@ pub enum Failure {
 
 pub extern "C" fn alloc(n: i64) -> *mut u8 {
     let n = (n.max(0) as usize + 7) & !7;
+    // a page loads one program after another, and nothing of the one before is read again
+    #[cfg(target_family = "wasm")]
+    if KEEP.get() {
+        KEEP.set(false);
+        let p = KEPT.with_borrow_mut(|a| in_arena(a, || alloc(n as i64)));
+        KEEP.set(true);
+        return p;
+    }
     if KEEP.get() {
         return Box::leak(vec![0u64; n / 8 + 1].into_boxed_slice()).as_mut_ptr().cast();
     }
@@ -83,6 +101,14 @@ pub extern "C" fn alloc(n: i64) -> *mut u8 {
         a.left -= n;
         p
     })
+}
+/// Forgets what a run that stopped was in the middle of
+#[cfg(target_family = "wasm")]
+pub fn reset() {
+    KEEP.set(false);
+    MAKING.take();
+    arena_clear();
+    crate::memo::reset();
 }
 pub fn arena_used() -> usize {
     ARENA.with_borrow(|a| a.used)
@@ -249,9 +275,19 @@ static WORLD: AtomicPtr<World> = AtomicPtr::new(std::ptr::null_mut());
 pub fn set_world(w: World) {
     WORLD.store(Box::leak(Box::new(w)), Ordering::Release);
     *MADE.0.lock().unwrap() = HashMap::new();
+    #[cfg(target_family = "wasm")]
+    KEPT.with_borrow_mut(|a| *a = Arena::new());
+}
+/// Only for `Loaded::free`
+#[cfg(target_family = "wasm")]
+pub(crate) fn free_world() {
+    let old = WORLD.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !old.is_null() {
+        drop(unsafe { Box::from_raw(old) });
+    }
 }
 pub fn world() -> &'static World {
-    // a world is never freed
+    // a world is never freed while its program can run
     unsafe { WORLD.load(Ordering::Acquire).as_ref() }.expect("no program is loaded yet")
 }
 
@@ -263,7 +299,7 @@ unsafe fn items(from: *const u8, to: *mut u8, s: usize, copy: impl FnOnce(*const
         if x.len > 0 {
             copy(x.ptr, p, x.len as usize);
         }
-        to.cast::<List>().write_unaligned(List { ptr: p, len: x.len, cap: x.len });
+        to.cast::<List>().write_unaligned(List::new(p, x.len, x.len));
     }
 }
 /// Copies anew, including the lists inside. `to` may already hold the same bytes.
@@ -381,6 +417,13 @@ pub fn stop(f: Failure) -> ! {
     let f = crate::par::failed(f, mark);
     mark([0, 0], &f);
     crate::par::leave();
+    #[cfg(target_family = "wasm")]
+    crate::wasm::stop(f);
+    #[cfg(not(target_family = "wasm"))]
+    park(f)
+}
+#[cfg(not(target_family = "wasm"))]
+fn park(f: Failure) -> ! {
     OUT.with_borrow(|o| {
         if let Some(o) = o {
             let _ = o.send(f);
@@ -424,6 +467,9 @@ pub fn enter(k: usize, out: *mut u8, args: *const *const u8, n: usize) {
     }
     match w.image.door(k) {
         Ok(0) => call_outside(k as i64, args, n as i64, out),
+        #[cfg(target_family = "wasm")]
+        Ok(d) => unsafe { crate::wasm::enter(d, out, args, n) },
+        #[cfg(not(target_family = "wasm"))]
         Ok(d) => {
             let d: extern "C" fn(*mut u8, *const *const u8) = unsafe { std::mem::transmute(d) };
             d(out, args);
@@ -499,7 +545,7 @@ pub unsafe fn put_text(s: &str, p: *mut u8) {
     unsafe {
         let q = if s.is_empty() { std::ptr::null_mut() } else { alloc(s.len() as i64) };
         std::ptr::copy_nonoverlapping(s.as_ptr(), if q.is_null() { std::ptr::NonNull::dangling().as_ptr() } else { q }, s.len());
-        p.cast::<List>().write_unaligned(List { ptr: q, len: s.len() as i64, cap: s.len() as i64 });
+        p.cast::<List>().write_unaligned(List::new(q, s.len() as i64, s.len() as i64));
     }
 }
 /// Refers to text that lies elsewhere. Without room of its own, so adding to it copies it first
@@ -507,7 +553,7 @@ pub unsafe fn put_text(s: &str, p: *mut u8) {
 /// # Safety
 /// `p` must have room for a string, and the text must stay as long as it.
 pub unsafe fn put_part(s: &str, p: *mut u8) {
-    unsafe { p.cast::<List>().write_unaligned(List { ptr: s.as_ptr().cast_mut(), len: s.len() as i64, cap: 0 }) }
+    unsafe { p.cast::<List>().write_unaligned(List::new(s.as_ptr().cast_mut(), s.len() as i64, 0)) }
 }
 /// Whether a string can be cut at these two places
 pub extern "C" fn cuts(p: *const u8, i: i64, j: i64) -> i64 {
@@ -559,7 +605,7 @@ pub extern "C" fn keyed(what: i64, t: *const Type, a: *const *mut u8, out: *mut 
                 for (to, from) in ix.iter().enumerate() {
                     std::ptr::copy_nonoverlapping(key(*from), p.add(to * s), s);
                 }
-                m = List { ptr: p, len: ix.len() as i64, cap: ix.len() as i64 };
+                m = List::new(p, ix.len() as i64, ix.len() as i64);
             }
             return out.cast::<List>().write_unaligned(m);
         }

@@ -23,7 +23,20 @@ impl Site {
     }
 }
 /// Machine code of one item: the values from outside the loop, the number, the list to push to
-type Item = extern "C" fn(*const u8, i64, *mut List);
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+struct Item(extern "C" fn(*const u8, i64, *mut List));
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Copy)]
+struct Item(*const u8);
+impl Item {
+    fn run(self, env: *const u8, i: i64, list: &mut List) {
+        #[cfg(not(target_family = "wasm"))]
+        (self.0)(env, i, list);
+        #[cfg(target_family = "wasm")]
+        unsafe { crate::wasm::item(self.0, env, i, list) }
+    }
+}
 /// Less work than this in all (ns) is not worth starting a thread
 const WORTH: u64 = 200_000;
 /// Light items are taken several at a time, about this much work (ns)
@@ -115,13 +128,13 @@ pub extern "C" fn together(site: *const Site, item: *const u8, env: *const u8, f
     let (site, item) = unsafe { (&*site, std::mem::transmute::<*const u8, Item>(item)) };
     // light work goes on right here, until it turns out not to be light
     let each = site.each.load(Ordering::Relaxed);
-    let mut head = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+    let mut head = List::new(std::ptr::null_mut(), 0, 0);
     let mut at = from;
     if each > 0 && each.saturating_mul((to - from) as u64) < WORTH {
         let start = Instant::now();
         let mut took = 0;
         while at < to && took < WORTH {
-            item(env, at, &mut head);
+            item.run(env, at, &mut head);
             at += 1;
             took = start.elapsed().as_nanos() as u64;
         }
@@ -163,7 +176,7 @@ pub extern "C" fn together(site: *const Site, item: *const u8, env: *const u8, f
     }
     memo::gather(order.into_iter().map(|x| x.2), inner);
     rt::arena_add(parts.iter().map(|p| p.used).sum());
-    unsafe { out.write_unaligned(List { ptr: place, len, cap: len }) }
+    unsafe { out.write_unaligned(List::new(place, len, len)) }
 }
 
 /// Makes items until none is left
@@ -185,10 +198,10 @@ fn work(job: &Arc<Job>, owner: bool) -> Part {
         if i >= job.end.load(Ordering::Relaxed) {
             break;
         }
-        let mut list = List { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+        let mut list = List::new(std::ptr::null_mut(), 0, 0);
         NOW.with_borrow_mut(|n| n.push(Now { job: job.clone(), item: i, owner, before: rt::making() }));
         let ((), frame) = rt::giving_back(|| {
-            let r = memo::apart(|| (i..job.to.min(i + n)).for_each(|i| (job.item)(job.env, i, &mut list)));
+            let r = memo::apart(|| (i..job.to.min(i + n)).for_each(|i| job.item.run(job.env, i, &mut list)));
             rt::in_arena(&mut part.memory, || unsafe {
                 let from = list;
                 rt::deep(&job.site.list, w, (&raw const from).cast(), (&raw mut list).cast());

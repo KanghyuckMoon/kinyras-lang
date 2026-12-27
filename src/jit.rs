@@ -9,9 +9,15 @@ use crate::tir::Data;
 use crate::tir::{E, Func, Id, K, Keyed, Math, S, Small, Type};
 use cranelift::codegen::inline::{Inline, InlineCommand};
 use cranelift::codegen::ir::{BlockArg, ExternalName, FuncRef, Function, Inst, Opcode, MemFlagsData, SigRef, StackSlot};
-use cranelift::prelude::{AbiParam, Block, Configurable, FloatCC, FunctionBuilder, FunctionBuilderContext, InstBuilder, IntCC, Signature, StackSlotData, StackSlotKind, TrapCode, Variable, settings, types};
+use cranelift::prelude::{AbiParam, Block, FloatCC, FunctionBuilder, FunctionBuilderContext, InstBuilder, IntCC, Signature, StackSlotData, StackSlotKind, TrapCode, Variable, types};
+#[cfg(not(target_family = "wasm"))]
+use cranelift::prelude::{Configurable, settings};
+#[cfg(not(target_family = "wasm"))]
 use cranelift_jit::{JITBuilder, JITModule};
+#[cfg(not(target_family = "wasm"))]
 use cranelift_module::{FuncId, Linkage, Module};
+#[cfg(target_family = "wasm")]
+use crate::wasm::{FuncId, JITModule, Linkage};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -195,14 +201,23 @@ fn signature(m: &JITModule, f: &Func) -> (Signature, bool) {
     (s, direct)
 }
 
-/// `step` marks the values that are called through the store
-pub fn build(p: &'static Program, step: Vec<bool>, slow: Option<&'static Watch>) -> Image {
+#[cfg(not(target_family = "wasm"))]
+fn machine() -> JITModule {
     let mut flags = settings::builder();
     for (k, v) in [("opt_level", "speed"), ("is_pic", "false"), ("use_colocated_libcalls", "false"), ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })] {
         flags.set(k, v).unwrap();
     }
     let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(flags)).unwrap();
-    let mut m = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
+    JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()))
+}
+#[cfg(target_family = "wasm")]
+fn machine() -> JITModule {
+    JITModule::default()
+}
+
+/// `step` marks the values that are called through the store
+pub fn build(p: &'static Program, step: Vec<bool>, slow: Option<&'static Watch>) -> Image {
+    let mut m = machine();
     let ids = p.funcs.iter().enumerate().map(|(k, f)| f.body.as_ref().map(|_| m.declare_function(&format!("f{k}"), Linkage::Local, &signature(&m, f).0).unwrap())).collect();
     let n = p.funcs.len();
     Image { doors: (0..n).map(|_| AtomicUsize::new(0)).collect(), work: Mutex::new(Work { m, s: Shared { p, ids, step, slow, types: HashMap::new() }, done: vec![false; n] }), bytes: AtomicUsize::new(0), took: AtomicUsize::new(0) }
@@ -260,7 +275,14 @@ impl Image {
                 doors.push((k, door(m, &mut ctx, &mut fx, k, &p.funcs[k], id)));
             }
         }
+        #[cfg(not(target_family = "wasm"))]
         m.finalize_definitions().unwrap();
+        #[cfg(target_family = "wasm")]
+        {
+            let f = &p.funcs[want[0]];
+            m.finalize_definitions().map_err(|e| Fail::new(f.pos, "K099", format!("`{}` could not be compiled", f.name), e, "this is a bug in Kinyras. Please report it with this source"))?;
+            self.bytes.store(m.bytes, Ordering::Relaxed);
+        }
         for (k, d) in doors {
             self.doors[k].store(m.get_finalized_function(d) as usize, Ordering::Release);
         }

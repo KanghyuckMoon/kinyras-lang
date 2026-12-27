@@ -110,7 +110,7 @@ fn steps(p: &Program) -> Vec<bool> {
             }
         }
     }
-    (0..n).map(|k| none(k) || p.funcs[k].body.is_some() && (p.funcs[k].kept || loops[k] && !hot[k])).collect()
+    (0..n).map(|k| !p.funcs[k].act && (none(k) || p.funcs[k].body.is_some() && (p.funcs[k].kept || loops[k] && !hot[k]))).collect()
 }
 
 /// The fields read from the parameters, including those read by the values called

@@ -22,6 +22,7 @@ used. If it is slower, the language is fixed first.
 - Strings that are built, taken apart and read (`format!`, `split`, `parse`), and maps and sets in the order of their keys
 - JSON without a fixed shape (`Json`), shapes and answers that borrow (`&T`) without lifetimes to write, and types of the Rust
   around it (`as rust`)
+- Files and the clock, in `act`s that are kept apart from values
 
 ## 1. Use exported Rust in a real product (in progress)
 Keep the Kinyras source as the original and ship the Rust that `kin rust` writes. It should run about as fast as Rust
@@ -29,8 +30,8 @@ written by hand, and a test should fail if the two ever drift apart.
 
 ## 2. Move more computations, one at a time
 - Start new computations in Kinyras
-- Add what they turn out to need. What blocks the most of our own Rust now, in order: files and
-  time, traits, threads
+- Add what they turn out to need. What blocks the most of our own Rust now, in order: traits,
+  threads, other programs and the network
 - Lay out data and handle several items at once automatically, to close the speed gap with Rust
 
 ## 3. Shaders
@@ -38,7 +39,7 @@ Write a formula once and run it on both the CPU and the GPU, so the two cannot d
 (`kin slang`). Next: whole passes, with their buffers, textures and rays.
 
 ## 4. The outside world
-Files, windows and the graphics card, so that a program does not need a Rust host.
+The network, windows and the graphics card, so that a program does not need a Rust host.
 
 ## 5. Release builds without Rust
 Hand programs to LLVM directly for optimised builds, instead of going through exported Rust. Development keeps the

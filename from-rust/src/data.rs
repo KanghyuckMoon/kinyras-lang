@@ -54,6 +54,10 @@ impl Types<'_> {
         for f in fields {
             let a = said(&f.attrs, FIELD)?;
             let t = self.ty(&i.at, None, &f.ty);
+            // serde writes one as two whole numbers
+            if quote::ToTokens::to_token_stream(&f.ty).to_string().contains("Duration") {
+                return Some(false);
+            }
             let bare = a.contains_key("default") || own.contains_key("default");
             let fits = match a.get("skip_serializing_if").map(String::as_str) {
                 None => true,
@@ -70,7 +74,7 @@ impl Types<'_> {
     /// Whether `read_json` and `write_json` take the type
     pub fn holds(&self, t: &Ty) -> bool {
         match t {
-            Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Str | Ty::Json | Ty::Vec(None, _) => true,
+            Ty::Bool | Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Str | Ty::Path | Ty::Json | Ty::Vec(None, _) => true,
             Ty::List(t) | Ty::Opt(t) | Ty::Arr(t, _) | Ty::Set(t) => self.holds(t),
             Ty::Tuple(v) => v.iter().all(|t| self.holds(t)),
             Ty::Map(k, v) => matches!(**k, Ty::Str | Ty::Int(_)) && self.holds(v),

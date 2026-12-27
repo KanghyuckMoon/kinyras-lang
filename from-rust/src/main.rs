@@ -1,5 +1,6 @@
 //! Rust to Kinyras. See README.md.
 mod data;
+mod files;
 mod iter;
 mod macros;
 mod marks;

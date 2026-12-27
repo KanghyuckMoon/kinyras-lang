@@ -1,0 +1,30 @@
+// A Julia set: every point is squared and moved, again and again. The colour is how long it stays near.
+// Drag in the picture to choose where it is moved to
+value MOVE -> v2 { [-0.79, 0.15] } // drag
+value ZOOM -> f32 { 0.45 } // 0.3 to 4
+value ROUNDS -> int { 160 } // 20 to 400
+value TINT -> v3 { [0.0, 0.6, 1.0] } // colour
+
+value steps(from: v2) -> f32 {
+    var (a, b) = (from.x, from.y);
+    for i in 0..ROUNDS {
+        let far = a * a + b * b;
+        // the part after the point makes the bands smooth
+        if far > 64.0 { return f32(i) + 1.0 - ln(0.5 * ln(far)) / ln(2.0); }
+        let next = a * a - b * b + MOVE.x;
+        b = 2.0 * a * b + MOVE.y;
+        a = next;
+    }
+    0.0
+}
+
+value pixel(x: f32, y: f32) -> v3 {
+    let n = steps([x, y] / ZOOM);
+    if n == 0.0 { return [0.02, 0.02, 0.04]; }
+    let k = 3.0 + n * 0.15;
+    [0.5 + 0.5 * cos(k + TINT.x), 0.5 + 0.5 * cos(k + TINT.y), 0.5 + 0.5 * cos(k + TINT.z)]
+}
+
+check far_away_leaves_at_once {
+    must steps([10.0, 10.0]) < 3.0;
+}

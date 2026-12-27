@@ -13,6 +13,26 @@ pub struct Program {
     pub names: HashMap<Id, String>,
     /// Why an item was left out although it was written: what it uses, or what the checker said
     pub out: BTreeMap<Id, String>,
+    /// Those that use files, the clock or something else outside
+    pub acts: HashSet<Id>,
+}
+
+/// Whether a text calls something that only an act may call
+fn outside(text: &str) -> bool {
+    kinyras::text::OPS.iter().filter(|o| o.act).any(|o| text.match_indices(&format!("{}(", o.name)).any(|(k, _)| !text[..k].ends_with(|c: char| c.is_alphanumeric() || "_.\u{2}".contains(c))))
+}
+/// Those that call it, directly or through others
+fn acts(done: &[Done]) -> HashSet<Id> {
+    let mut users: HashMap<Id, Vec<Id>> = HashMap::new();
+    for (i, d) in done.iter().enumerate() {
+        d.uses.iter().for_each(|u| users.entry(*u).or_default().push(i));
+    }
+    let mut todo: Vec<Id> = (0..done.len()).filter(|i| outside(&done[*i].text)).collect();
+    let mut r: HashSet<Id> = todo.iter().copied().collect();
+    while let Some(i) = todo.pop() {
+        todo.extend(users.get(&i).into_iter().flatten().filter(|u| r.insert(**u)));
+    }
+    r
 }
 
 /// Items that call themselves, directly or through others
@@ -61,7 +81,13 @@ impl Program {
     pub fn make(ts: &Types, say: bool) -> Program {
         let n = ts.w.items.len();
         let done: Vec<Done> = (0..n).map(|id| translate::item(ts, id, false)).collect();
-        let mut p = Program { done, kept: BTreeSet::new(), names: HashMap::new(), out: BTreeMap::new() };
+        let mut p = Program { done, kept: BTreeSet::new(), names: HashMap::new(), out: BTreeMap::new(), acts: HashSet::new() };
+        p.acts = acts(&p.done);
+        for i in &p.acts {
+            if !matches!(ts.w.items[*i].what, What::Fn(_) | What::Method { .. }) {
+                p.done[*i].gaps.push(Gap { language: true, what: "a constant that uses files or the clock".into(), line: ts.w.items[*i].lines.0 });
+            }
+        }
         p.kept = (0..n).filter(|i| p.done[*i].gaps.is_empty() && !matches!(ts.w.items[*i].what, What::Alias(_)) && ts.vec_like(*i).is_none()).collect();
         let shapes: BTreeSet<Id> = p.kept.iter().filter(|i| matches!(ts.w.items[**i].what, What::Struct(_) | What::Enum(_))).copied().collect();
         for i in circles(&p.done, &p.kept) {
@@ -150,6 +176,10 @@ impl Program {
         let mut o = String::new();
         for (k, part) in self.done[id].text.split(['\u{1}', '\u{2}']).enumerate() {
             o += if k % 2 == 1 { self.names.get(&part.parse().unwrap()).map_or("?", |s| s) } else { part };
+        }
+        if self.acts.contains(&id) {
+            let at = if o.starts_with("value ") { 0 } else { o.find("\nvalue ").map_or(0, |k| k + 1) };
+            o.replace_range(at..at + "value".len(), "act");
         }
         indent(&o)
     }

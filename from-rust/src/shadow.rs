@@ -169,7 +169,8 @@ pub fn write(ts: &Types, p: &Program, root: &Path, to: &Path, skip: &BTreeSet<Id
         let at = texts[i.file].at(i.span.end());
         edits.entry(i.file).or_default().push((at, at, copy_out(name, &i.what)));
     }
-    for id in p.kept.iter().filter(|i| !skip.contains(i) && !p.done[**i].open) {
+    // an act would do everything twice
+    for id in p.kept.iter().filter(|i| !skip.contains(i) && !p.done[**i].open && !p.acts.contains(i)) {
         let i = &w.items[*id];
         if i.made {
             continue;

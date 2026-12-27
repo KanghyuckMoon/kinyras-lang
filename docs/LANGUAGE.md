@@ -231,6 +231,55 @@ check loose {
 - Keys are kept in order. A part cannot be assigned to: build a new one.
 - Exported Rust takes and gives `serde_json::Value`, and for `map<str, Json>` a `serde_json::Map`.
 
+## Files and time
+
+A `value` only computes: with the same arguments it always gives the same answer. What reads or writes files, or asks for the
+time, is an `act`. It is written like a value, always with `()`, and the language keeps the two apart: a `value` that calls an act is an
+error (K057). So the word `act` in front of a name tells that something outside the program is involved, and a game's tick or a replay,
+written in values, cannot come to depend on a clock or a file.
+
+```kin
+value total(text: str) -> int! {
+    var s = 0;
+    for l in lines(text) { let n: int = parse(l)?; s += n; }
+    Ok(s)
+}
+act add_up(from: str, to: str) -> int! {
+    let n = total(read_text(from)?).map_err(|e| format!("{from}: {e}"))?;
+    save_text(to, format!("{n}\n"))?;
+    Ok(n)
+}
+check files_are_read_and_written {
+    let dir = path_join(temp_folder(), format!("kin-manual-{}-{}", process_id(), unix_nanos()));
+    let (a, b) = (path_join(dir, "a.txt"), path_join(dir, "b.txt"));
+    must make_folder(dir) == Ok(()) && write_text(a, "1\n2\n") == Ok(());
+    must add_up(a, b) == Ok(3) && read_text(b) == Ok("3\n");
+    must add_up(b, dir) == Err(format!("{dir}: is a folder"));
+    must read_text(path_join(dir, "c")) == Err(format!("{}: no such file or folder", path_join(dir, "c")));
+    must remove_folder(dir) == Ok(true);
+}
+```
+
+Read first, compute in values, write last. What an act does is never skipped: acts, and checks that use them, run every time. The values
+they call are skipped as ever when the text they are given is the same.
+
+- **Read:** `read_text(path)` (UTF-8 only), `read_bytes(path)`, and `find_text(path)`, which gives `None` when there is no such file.
+- **Write:** `save_text(path, s)` and `save_bytes` replace a file whole: whenever the program stops, the old text or the new one is there,
+  never half. Use them for what must not be lost. `write_text write_bytes` write in place, `append_text` adds at the end,
+  `create_text` gives `false` and changes nothing when the file is there already.
+- **Folders:** `list_folder(path)` (names in order), `make_folder` (and those above it), `is_file is_folder`,
+  `remove_file remove_folder` (`false` when there was none; a folder goes with all that is in it), `move_file(from, to)`, `copy_file(from, to)`,
+  `file_size`, `file_time` (when it was changed, as `unix_nanos`), `temp_folder()`.
+- **Time:** `clock()` is seconds as an `f64` that only go forward: take the difference of two. `unix_nanos()` is the time of day, since 1970.
+  `sleep(seconds)`. Also `process_id()` and `env_var(name)`, a `str?`.
+- **Reasons** are the same on every system: the path, then `no such file or folder`, `is a folder`, `is not a folder`, `not allowed`,
+  `already exists`, `no space left`, `is not a name for a file`, `in use by another program` or `not UTF-8 text at byte 7`. Others are the system's own.
+- **Paths** are strings, and computing with them is for values too: `path_join path_folder path_name path_stem path_ending`. `/` and `\` both part
+  names, on every system.
+
+An act cannot be `kept` (K041), run in a `for par` (K040), be exported to a shader, or be swapped with `live` or `plug`. An act may hand
+`|x| ..` with acts inside to a value that takes `any`. `kin run` runs an act like a value: it does what it says.
+
 ## Borrowing
 
 `&x` is `x` without a copy, and `&t` its type. A shape, a list, a map or an answer can hold it:

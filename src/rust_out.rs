@@ -3,6 +3,7 @@
 //! An outside value is called as a function of the same name in `super::outside`.
 //!
 //! With `live`, a running Rust program can swap the exported values for ones compiled from changed source (`crate::live`).
+use crate::syntax::UNSEEN;
 use crate::check::{Program, each};
 use crate::lean::{Lean, lean, rounds};
 use crate::rt;
@@ -288,6 +289,7 @@ pub(crate) fn word(n: &str) -> String {
 }
 
 /// Added when the program can fail (`T!`): `Result` read the way every other choice is read
+const FILES: &str = include_str!("files.rs");
 const TRIED: &str = r#"
 trait KinTried<T, E> { fn kin_tag(&self) -> i64; fn Ok__0(&self) -> &T; fn Err__0(&self) -> &E; }
 impl<T, E> KinTried<T, E> for Result<T, E> {
@@ -335,6 +337,9 @@ pub fn export_live(p: &Program, entries: &[&str]) -> Result<String, String> {
     let hosts = hosts(p);
     for k in live.iter().copied().chain(hosts) {
         let f = &p.funcs[k];
+        if f.act {
+            return Err(format!("`{}` cannot be swapped live: it is an act. Name the values it calls", f.name));
+        }
         if f.params.is_empty() || f.params.iter().any(|i| i.1 || !packs(p, &f.locals[i.0].ty)) || !packs(p, &f.ret) || f.ret == Type::Unit {
             return Err(format!("`{}` cannot be swapped live: it needs parameters, and no lists, strings or `&mut`", f.name));
         }
@@ -363,6 +368,9 @@ fn plugs(p: &Program, entries: &[&str]) -> Result<Vec<usize>, String> {
     entries.iter().map(|n| {
         let k = *p.index.get(*n).ok_or(format!("there is no value named `{n}`"))?;
         let f = &p.funcs[k];
+        if f.act {
+            return Err(format!("`{n}` cannot be plugged: it is an act. Name the values it calls"));
+        }
         if f.ret == Type::Unit || f.params.iter().any(|i| i.1) {
             return Err(format!("`{n}` cannot be plugged: it needs an answer and no `&mut`"));
         }
@@ -528,8 +536,14 @@ fn write(p: &Program, tests: bool, serde: Serde, live: Vec<usize>, plug: bool, p
     }
     if !o.texts.is_empty() {
         o.s.push('\n');
+        let mut files = false;
         for n in std::mem::take(&mut o.texts) {
-            let _ = writeln!(o.s, "{}", (crate::text::OPS[n].source)());
+            let source = (crate::text::OPS[n].source)();
+            files |= source.contains("kin_files::");
+            let _ = writeln!(o.s, "{source}");
+        }
+        if files {
+            let _ = write!(o.s, "/// Files, paths and time\n#[allow(dead_code)]\nmod kin_files {{\n{}}}\n", FILES.replace("\r\n", "\n"));
         }
     }
     if o.tried.get() {
@@ -864,6 +878,8 @@ impl Out<'_> {
             _ if a.ty.flat() => self.val(a),
             _ => self.refer(a),
         }).collect();
+        let f = &self.p.funcs[k];
+        let a = if f.params.first().is_some_and(|p| f.locals[p.0].name == UNSEEN) { Vec::new() } else { a };
         let call = format!("{}{}({})", self.names[k], if self.p.funcs[k].places.is_some() { "__kept" } else { "" }, a.join(", "));
         if first.is_empty() { call } else { format!("{{ {first}{call} }}") }
     }
@@ -1136,7 +1152,7 @@ impl Out<'_> {
             self.line(&format!("    static V: OnceLock<{t}> = OnceLock::new();"));
             self.line("    V.get_or_init(|| {");
         } else {
-            let mut ps: Vec<String> = f.params.iter().enumerate().map(|(n, (i, _))| format!("{}: {}", self.local(*i), self.param(k, n))).collect();
+            let mut ps: Vec<String> = f.params.iter().enumerate().filter(|(_, p)| f.locals[p.0].name != UNSEEN).map(|(n, (i, _))| format!("{}: {}", self.local(*i), self.param(k, n))).collect();
             let mut ret = if f.ret == Type::Unit { String::new() } else { format!(" -> {}", self.gives(k)) };
             let mut life = if self.flows(k) { "<'a>" } else { "" };
             // with one thing to borrow from, Rust needs no name for the lifetime
@@ -1147,6 +1163,9 @@ impl Out<'_> {
                 ret = ret.replace("&'a ", "&").replace("<'a>", "<'_>");
             }
             let name = format!("{name}{life}");
+            if f.act {
+                self.line("/// An act: uses files, the clock or something else outside the program");
+            }
             let open = if self.live.is_empty() || self.live.contains(&k) { "pub " } else { "" };
             if let (Some(n), Type::List(t)) = (self.lean.gives, &f.ret) {
                 let args = f.params.iter().map(|(i, _)| self.local(*i)).collect::<Vec<_>>().join(", ");
@@ -1327,7 +1346,7 @@ impl Out<'_> {
             S::Expr(e) => {
                 if let K::Block(None, v, None) = &e.k {
                     self.stmts(v);
-                } else {
+                } else if !matches!((&e.k, &e.ty), (K::Local(_), Type::Unit)) {
                     let v = self.val(e);
                     self.line(&format!("{v};"));
                 }

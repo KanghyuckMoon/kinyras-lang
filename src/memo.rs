@@ -82,8 +82,16 @@ pub fn set(m: Memo) -> &'static Memo {
     MEMO.store(std::ptr::from_ref(m).cast_mut(), Ordering::Release);
     m
 }
+/// Only for `Loaded::free`
+#[cfg(target_family = "wasm")]
+pub(crate) fn free() {
+    let old = MEMO.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !old.is_null() {
+        drop(unsafe { Box::from_raw(old) });
+    }
+}
 pub fn get() -> Option<&'static Memo> {
-    // a memo is never freed
+    // a memo is never freed while its program can run
     unsafe { MEMO.load(Ordering::Acquire).as_ref() }
 }
 
@@ -367,7 +375,7 @@ impl Memo {
                         }
                         let q = rt::alloc(b.len() as i64);
                         std::ptr::copy_nonoverlapping(b.as_ptr(), q, b.len());
-                        p.cast::<List>().write_unaligned(List { ptr: q, len: n as i64, cap: n as i64 });
+                        p.cast::<List>().write_unaligned(List::new(q, n as i64, n as i64));
                         return Some(());
                     }
                     let whole = solid(e, w);
@@ -380,7 +388,7 @@ impl Memo {
                             self.read(e, w, from, q.add(i * s))?;
                         }
                     }
-                    p.cast::<List>().write_unaligned(List { ptr: q, len: n as i64, cap: n as i64 });
+                    p.cast::<List>().write_unaligned(List::new(q, n as i64, n as i64));
                 }
                 Type::Opt(e) => {
                     let on = take(from, 1)?[0];
@@ -627,6 +635,13 @@ pub fn made(k: usize) -> Option<*const u8> {
     Some(p as *const u8)
 }
 
+/// Forgets the steps that were running
+#[cfg(target_family = "wasm")]
+pub fn reset() {
+    FRAMES.take();
+    OWN.take();
+    PARTS.take();
+}
 /// How many steps this thread is computing
 pub fn making() -> usize {
     OWN.with_borrow(Vec::len)

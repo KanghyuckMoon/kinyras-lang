@@ -1,6 +1,10 @@
-//! What strings can do, and `format!`.
+//! What strings, files and the clock can do, and `format!`.
 //!
 //! Every line of `OPS` is a Rust function. Machine code calls it, and exported Rust gets its source, so both give the same answers.
+#[cfg(not(target_family = "wasm"))]
+use crate::files as kin_files;
+#[cfg(target_family = "wasm")]
+use crate::page as kin_files;
 use crate::rt::{self, List, World, size};
 use crate::tir::{Small, Type};
 use std::fmt::{self, Write};
@@ -12,6 +16,8 @@ pub struct Op {
     pub gives: &'static str,
     /// The answer is a part of the first argument, not a string of its own
     pub part: bool,
+    /// It looks at or changes something outside the program: only an `act` may use it
+    pub act: bool,
     /// What exported Rust gets
     pub source: fn() -> String,
     /// The places of the arguments, and the place of the answer
@@ -42,6 +48,16 @@ impl Take<'_> for i64 {
         unsafe { p.cast::<i64>().read_unaligned() }
     }
     fn give(x: &i64) -> i64 {
+        *x
+    }
+}
+impl Take<'_> for f64 {
+    const KIN: &'static str = "f64";
+    type Held = f64;
+    unsafe fn hold(p: *const u8) -> f64 {
+        unsafe { p.cast::<f64>().read_unaligned() }
+    }
+    fn give(x: &f64) -> f64 {
         *x
     }
 }
@@ -94,6 +110,11 @@ impl Give for String {
         unsafe { rt::put_text(&self, p) }
     }
 }
+impl Give for () {
+    const KIN: &'static str = "()";
+    const SIZE: usize = 0;
+    unsafe fn give(self, _: *mut u8) {}
+}
 macro_rules! numbers {
     ($($t:ty, $kin:literal, $as:ty;)*) => { $(impl Give for $t {
         const KIN: &'static str = $kin;
@@ -112,7 +133,7 @@ macro_rules! lists {
             let (n, s) = (self.len(), <$t>::SIZE);
             let q = rt::alloc((n * s) as i64);
             self.into_iter().enumerate().for_each(|(i, x)| unsafe { x.give(q.add(i * s)) });
-            unsafe { p.cast::<List>().write_unaligned(List { ptr: q, len: n as i64, cap: n as i64 }) }
+            unsafe { p.cast::<List>().write_unaligned(List::new(q, n as i64, n as i64)) }
         }
     })* };
 }
@@ -161,13 +182,13 @@ macro_rules! tries {
         }
     )* };
 }
-tries! { String, "str!"; i64, "int!"; f32, "f32!"; f64, "f64!"; bool, "bool!"; u8, "u8!"; u16, "u16!"; u32, "u32!"; i32, "i32!"; }
+tries! { String, "str!"; i64, "int!"; f32, "f32!"; f64, "f64!"; bool, "bool!"; u8, "u8!"; u16, "u16!"; u32, "u32!"; i32, "i32!"; (), "()!"; Vec<u8>, "[u8]!"; Vec<String>, "[str]!"; Option<String>, "str?!"; }
 
 macro_rules! ops {
-    ($($name:ident($($a:ident: $t:ty),*) -> $r:ty = $e:expr;)*) => {
+    ($($(#[$act:ident])? $name:ident($($a:ident: $t:ty),*) -> $r:ty = $e:expr;)*) => {
         pub const OPS: &[Op] = &[$({
             fn $name($($a: $t),*) -> $r { $e }
-            #[allow(unused_assignments)]
+            #[allow(unused_assignments, unused_mut, unused_variables)]
             unsafe fn run(args: *const *const u8, out: *mut u8) {
                 let mut n = 0;
                 $(
@@ -181,7 +202,8 @@ macro_rules! ops {
                 takes: &[$(<$t as Take>::KIN),*],
                 gives: <$r as Give>::KIN,
                 part: <$r as Give>::PART,
-                source: || format!("fn kin_{}({}) -> {} {{ {} }}", stringify!($name), [$(format!("{}: {}", stringify!($a), stringify!($t))),*].join(", "), stringify!($r), stringify!($e)),
+                act: { const ACT: &[&str] = &[$(stringify!($act)),*]; !ACT.is_empty() },
+                source: || format!("fn kin_{}({}) -> {} {{ {} }}", stringify!($name), <[String]>::join(&[$(format!("{}: {}", stringify!($a), stringify!($t))),*], ", "), stringify!($r), stringify!($e)),
                 run,
             }
         }),*];
@@ -236,6 +258,36 @@ ops! {
     parse_u16(s: &str) -> Result<u16, String> = s.parse::<u16>().map_err(|e| e.to_string());
     parse_u32(s: &str) -> Result<u32, String> = s.parse::<u32>().map_err(|e| e.to_string());
     parse_i32(s: &str) -> Result<i32, String> = s.parse::<i32>().map_err(|e| e.to_string());
+    path_join(folder: &str, name: &str) -> String = kin_files::path_join(folder, name);
+    path_folder(path: &str) -> String = kin_files::path_folder(path);
+    path_name(path: &str) -> String = kin_files::path_name(path);
+    path_stem(path: &str) -> String = kin_files::path_stem(path);
+    path_ending(path: &str) -> String = kin_files::path_ending(path);
+    #[act] read_text(path: &str) -> Result<String, String> = kin_files::read_text(path);
+    #[act] find_text(path: &str) -> Result<Option<String>, String> = kin_files::find_text(path);
+    #[act] read_bytes(path: &str) -> Result<Vec<u8>, String> = kin_files::read_bytes(path);
+    #[act] write_text(path: &str, s: &str) -> Result<(), String> = kin_files::write_bytes(path, s.as_bytes());
+    #[act] write_bytes(path: &str, b: &[u8]) -> Result<(), String> = kin_files::write_bytes(path, b);
+    #[act] append_text(path: &str, s: &str) -> Result<(), String> = kin_files::append_text(path, s);
+    #[act] create_text(path: &str, s: &str) -> Result<bool, String> = kin_files::create_text(path, s);
+    #[act] save_text(path: &str, s: &str) -> Result<(), String> = kin_files::save_bytes(path, s.as_bytes());
+    #[act] save_bytes(path: &str, b: &[u8]) -> Result<(), String> = kin_files::save_bytes(path, b);
+    #[act] is_file(path: &str) -> bool = std::path::Path::new(path).is_file();
+    #[act] is_folder(path: &str) -> bool = std::path::Path::new(path).is_dir();
+    #[act] list_folder(path: &str) -> Result<Vec<String>, String> = kin_files::list_folder(path);
+    #[act] make_folder(path: &str) -> Result<(), String> = kin_files::make_folder(path);
+    #[act] remove_file(path: &str) -> Result<bool, String> = kin_files::remove_file(path);
+    #[act] remove_folder(path: &str) -> Result<bool, String> = kin_files::remove_folder(path);
+    #[act] move_file(from: &str, to: &str) -> Result<(), String> = kin_files::move_file(from, to);
+    #[act] copy_file(from: &str, to: &str) -> Result<(), String> = kin_files::copy_file(from, to);
+    #[act] file_size(path: &str) -> Result<i64, String> = kin_files::file_size(path);
+    #[act] file_time(path: &str) -> Result<i64, String> = kin_files::file_time(path);
+    #[act] temp_folder() -> String = kin_files::temp_folder();
+    #[act] clock() -> f64 = kin_files::clock();
+    #[act] unix_nanos() -> i64 = kin_files::unix_nanos();
+    #[act] sleep(seconds: f64) -> () = kin_files::sleep(seconds);
+    #[act] process_id() -> i64 = kin_files::process_id();
+    #[act] env_var(name: &str) -> Option<String> = std::env::var(name).ok();
 }
 /// What `parse` can give
 pub const PARSED: [&str; 8] = ["int", "f32", "f64", "bool", "u8", "u16", "u32", "i32"];

@@ -1,0 +1,46 @@
+// A ball that bounces. Its path is a list, computed once and then drawn.
+value THROWN -> f32 { 1.1 } // 0 to 3
+value HEIGHT -> f32 { 0.75 } // 0 to 0.8
+value SPRING -> f32 { 0.8 } // 0.2 to 1
+value SHOWN -> int { 34 } // 0 to 59
+
+// A shape: named fields, some with a default
+value Ball { x: f32, y: f32, speed: v2 = [0.0, 0.0], bounces: int = 0, }
+
+// The last expression is the answer
+value moved(ball: Ball, dt: f32) -> Ball {
+    let speed: v2 = [ball.speed.x, ball.speed.y - 9.8 * dt];
+    let (x, y) = (ball.x + speed.x * dt, ball.y + speed.y * dt);
+    if y >= 0.0 { return Ball { x, y, speed, bounces: ball.bounces }; }
+    Ball { x, y: -y, speed: [speed.x, -speed.y * SPRING], bounces: ball.bounces + 1 }
+}
+// `var` can change, `let` cannot. A list is written [Ball]
+value path -> [Ball] {
+    var out = [Ball { x: -0.8, y: HEIGHT, speed: [THROWN * 0.6, 0.0] }];
+    for i in 0..59 {
+        var ball = out[i];
+        for k in 0..10 { ball = moved(ball, 0.004); }
+        push(&mut out, ball);
+    }
+    out
+}
+
+value pixel(x: f32, y: f32) -> v3 {
+    let floor_at = -0.36;
+    var c = if y < floor_at { [0.23, 0.27, 0.36] } else { [0.07, 0.09, 0.14] };
+    for (i, b) in enumerate(path) {
+        let (a, d) = (x - b.x, y - floor_at - b.y - 0.012);
+        let size = if i == SHOWN { 0.05 } else { 0.011 };
+        let colour = if i == SHOWN { [0.94, 0.54, 0.32] } else { [0.70, 0.73, 0.78] };
+        c = lerp(c, colour, 1.0 - smoothstep(size - 0.004, size, sqrt(a * a + d * d)));
+    }
+    c
+}
+
+// Checks run after every change. Loops can gather: max, sum, count, any, all
+check it_never_goes_below_the_floor {
+    must all(for b in path { b.y >= 0.0 });
+}
+check it_never_climbs_above_its_start {
+    must max(0.0, max(for b in path { b.y })) <= HEIGHT + 0.01;
+}

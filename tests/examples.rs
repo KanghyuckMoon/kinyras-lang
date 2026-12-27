@@ -17,6 +17,7 @@ fn language() {
     passes(&["tests/ok/error.kin"]);
     passes(&["tests/ok/borrow.kin"]);
     passes(&["tests/ok/json.kin"]);
+    passes(&["tests/ok/files.kin"]);
 }
 
 #[test]
@@ -30,7 +31,7 @@ fn examples() {
 fn manual() {
     let text = std::fs::read_to_string("docs/LANGUAGE.md").unwrap().replace("\r\n", "\n");
     let code: String = text.split("```kin\n").skip(1).map(|x| x.split("```").next().unwrap()).collect();
-    assert_eq!(code.matches("check ").count(), 9);
+    assert_eq!(code.matches("check ").count(), 10);
     let file = std::env::temp_dir().join(format!("kinyras-manual-{}.kin", std::process::id()));
     std::fs::write(&file, code).unwrap();
     passes(&[file.to_str().unwrap()]);

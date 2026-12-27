@@ -148,3 +148,33 @@ fn slang_and_rust_give_the_same_bits() {
     assert_eq!(go(&mut Command::new(at("shader"))), go(&mut Command::new(at("rust"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_shader_for_a_page() {
+    let glsl = |text: &str, live: &[&str]| slang_out::glsl(&run::parse_plain(&[run::Source { name: "std.kin".into(), text: run::STD.into() }, run::Source { name: "a.kin".into(), text: text.into() }]).unwrap(), "pixel", live, "k_");
+    let text = "value WIDE -> f32 { 0.5 }
+        value DEEP -> f32 { 2.0 }
+        value Dot { at: v2, extra: f32?, }
+        value dots -> [Dot] { [for i in 0..7 { Dot { at: [f32(i), 0.0], extra: None } }] }
+        value side(d: v3) -> v3 { norm_or(d, [0.0, 1.0, 0.0]) }
+        value pixel(x: f32, y: f32) -> v3 {
+            let steps = |a| { for j in 0..3 { for k in 0..5 { if f32(k + j) > a { return f32(k); } } } 0.7 };
+            var s = WIDE * DEEP + steps(x);
+            for d in dots { if d.at.x > x { s += d.extra ?? 1.0; } }
+            var r = rng(int(x) * 73856093, 3);
+            side([s, rand(&mut r), x % 2.0])
+        }";
+    let g = glsl(text, &["WIDE"]).unwrap();
+    let names: Vec<&str> = g.given.iter().map(|x| x.1.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    for s in ["uniform float k_WIDE;", "const float k_DEEP = 2.0;", "uniform usampler2D k_dots;", "kin_at_k_Dot(k_dots, ", "= true;\n", "kin_mul(kin_wide(int(x_0)), uvec2(73856093u, 0u))", "kin_fmod(x_0, 2.0)"] {
+        assert!(g.text.contains(s), "{s}\n{}", g.text);
+    }
+    // GLSL has none of these, and reads from top to bottom
+    for s in ["float3", "break b_", "Kin_opt<", "static", "lerp"] {
+        assert!(!g.text.contains(s), "{s}\n{}", g.text);
+    }
+    assert!(g.text.find("vec3 k_side(").unwrap() < g.text.find("vec3 k_pixel(").unwrap());
+    let e = glsl("value pixel(x: f32, y: f32) -> v3 { var v = [x]; push(&mut v, y); [v[0], v[1], 0.0] }", &[]).err().unwrap();
+    assert!(e.contains("K050") && e.contains("`pixel`"), "{e}");
+}

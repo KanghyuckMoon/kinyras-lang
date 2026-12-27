@@ -1,4 +1,4 @@
-//! Reads text into a tree. There are only six top-level words: value, way, ask, fact, step, check.
+//! Reads text into a tree. There are only seven top-level words: value, act, way, ask, fact, step, check.
 use crate::Fail;
 
 /// A place in the text: file number and byte offset.
@@ -243,6 +243,8 @@ pub struct Decl {
 
 #[derive(Clone, Debug)]
 pub struct Value {
+    /// `act`: it uses files, the clock or something else outside the program. It may give another answer every time
+    pub act: bool,
     pub params: Vec<Param>,
     pub ret: Option<Ty>,
     pub life: String,
@@ -296,7 +298,9 @@ const SYM: &[&str] = &[
     "|", "?",
 ];
 const NAMES: [&str; 8] = ["lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "SCREAMING-KEBAB-CASE"];
-const WORDS: [&str; 6] = ["value", "way", "ask", "fact", "step", "check"];
+/// The name of the parameter of an act that takes nothing
+pub const UNSEEN: &str = ".";
+const WORDS: [&str; 7] = ["value", "act", "way", "ask", "fact", "step", "check"];
 
 type R<X> = Result<X, Fail>;
 
@@ -697,9 +701,13 @@ impl Parser {
         let pos = self.pos();
         let word = self.id("a declaration")?;
         match word.as_str() {
-            "value" => {
+            "value" | "act" => {
+                let act = word == "act";
                 let name = self.id("a value")?;
-                let (mut data, rust) = self.data()?;
+                let (mut data, rust) = if act { (None, None) } else { self.data()? };
+                if act && !self.is("(") {
+                    return self.fail("K002", format!("expected `(` after `act {name}`"), "an act is done every time it is called, also when it takes nothing", format!("act {name}() -> type {{ .. }}"));
+                }
                 if self.is("{") && matches!(self.ahead(1), T::Id(x) if x.starts_with(|c: char| c.is_ascii_uppercase())) && !matches!(self.ahead(2), T::Sym(":")) {
                     return Ok(Decl { pos, name, what: What::Choice(self.choice(&mut data)?), data, rust });
                 }
@@ -713,7 +721,11 @@ impl Parser {
                 if data.is_some() || rust.is_some() {
                     return self.fail("K002", "expected `{` after `as`", "only shapes and choices are read and written", "value Name as data { field: type, }");
                 }
-                let params = if self.sym("(") { self.params(")", &mut None)?.into_iter().map(|p| Param { ty: if let Ty::Ref(t) = p.0.ty { *t } else { p.0.ty }, ..p.0 }).collect() } else { Vec::new() };
+                let mut params: Vec<Param> = if self.sym("(") { self.params(")", &mut None)?.into_iter().map(|p| Param { ty: if let Ty::Ref(t) = p.0.ty { *t } else { p.0.ty }, ..p.0 }).collect() } else { Vec::new() };
+                if act && params.is_empty() {
+                    // what takes nothing is computed once and kept, so an act that takes nothing is given a number that nobody sees
+                    params.push(Param { name: UNSEEN.into(), ty: Ty::Name("int".into()), inout: false });
+                }
                 let ret = if self.sym("->") { Some(self.ty()?) } else { None };
                 // unless told otherwise, a value is stored and must match to the bit
                 let life = ["store", "tick", "frame"].into_iter().find(|x| self.kw(x)).unwrap_or("store").to_string();
@@ -726,7 +738,7 @@ impl Parser {
                 }
                 let open = self.i;
                 self.need("{", "to open the body of the value")?;
-                let mut v = Value { params, ret, life, kept, places, reads: Vec::new(), truth: None, same: None, same_said: false };
+                let mut v = Value { act, params, ret, life, kept, places, reads: Vec::new(), truth: None, same: None, same_said: false };
                 if !self.is("}") && !["reads", "truth", "same"].iter().any(|x| self.is_kw(x)) {
                     // when there is only one way to compute it, the body is written directly
                     self.i = open;
@@ -837,7 +849,7 @@ impl Parser {
                     "test" | "assert" | "mod" => "check name { .. must condition; }".into(),
                     _ => near(x, &WORDS.map(String::from)).map_or("use one of the six".into(), |y| format!("change it to `{y}`")),
                 };
-                Err(Fail::new(pos, "K004", format!("`{x}` does not start a declaration"), "the only top-level words are value, way, ask, fact, step, check", fix))
+                Err(Fail::new(pos, "K004", format!("`{x}` does not start a declaration"), "the only top-level words are value, act, way, ask, fact, step, check", fix))
             }
         }
     }

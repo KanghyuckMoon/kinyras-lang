@@ -59,6 +59,18 @@ many marks are right and still not worth the work.
 Strings, `HashMap` and `BTreeMap` (both become `map`, which is always in the order of its keys), `Result`, `?`, `format!`, `parse`,
 `bail!` and `thiserror` enums. serde's attributes become `as data`: names, `tag`, `default`, `skip_serializing_if`, unknown fields.
 
+## Files and the clock
+
+A function that uses files or the clock, or calls one that does, becomes an `act`; everything else stays a `value`. `std::fs`,
+`Path`, `PathBuf`, `Instant`, `Duration`, `SystemTime`, `std::env` and `io::Error` are known.
+
+- Acts are not compared with the old Rust: doing it twice would write twice. Read them, or compare the folders they leave.
+- The reason of a failure is text and reads the same on every system. It is not the text of Rust's `io::Error`.
+- A path becomes a `str`. Comparing, ordering and `strip_prefix` of paths go by names in Rust and by letters in Kinyras, so an
+  item that does it stays. `parent` of `a/..` and an ending after a last dot differ as well.
+- Times become seconds in `f64`. `fs::copy` no longer gives the number of bytes.
+- Open files (`File`, `BufReader`), `read_dir` with its entries, other programs and streams stay.
+
 ## Limits
 
 - A `HashMap` is gone through in the order of its keys. Where the Rust went through it in the order of its hashes, that answer

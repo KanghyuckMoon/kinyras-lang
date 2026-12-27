@@ -44,6 +44,16 @@ pub fn method(t: &mut Tx, m: &syn::ExprMethodCall, a: X, want: Option<&Ty>) -> X
         }
         return a;
     }
+    let special = match a.t {
+        Ty::F64 => t.time_method(m, &a, &n),
+        Ty::Path => Some(t.path_method(m, &a, &n).unwrap_or_else(|| t.own(format!("{n} of a path"), s))),
+        // of a name that a path gave
+        Ty::Str if matches!(n.as_str(), "to_str" | "to_string_lossy" | "into_owned") => t.path_method(m, &a, &n),
+        _ => None,
+    };
+    if let Some(x) = special {
+        return x;
+    }
     match a.t.clone() {
         Ty::F32 | Ty::F64 | Ty::Int(_) | Ty::Bool => {
             let w = a.t.clone();

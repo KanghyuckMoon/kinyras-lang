@@ -124,6 +124,25 @@ impl Store {
             v.new_outs.push(call);
         }
     }
+    /// For a program that stays open and loads one source after another: keeps only what was used since the last time, if there is more than `most` bytes
+    pub fn tidy(&self, most: usize) {
+        let mut g = self.v.lock().unwrap();
+        let v = &mut *g;
+        if v.blobs.values().map(|b| b.to - b.from).sum::<usize>() < most {
+            return;
+        }
+        let used = std::mem::take(&mut v.used);
+        let mut keep: HashSet<u128> = used.iter().flat_map(|(_, e)| std::iter::once(e.out).chain(e.calls.iter().flat_map(|c| [c.1, c.2]))).collect();
+        let more: Vec<u128> = keep.iter().filter_map(|h| v.parts.get(h)).flatten().copied().collect();
+        keep.extend(more);
+        v.blobs.retain(|h, _| keep.contains(h));
+        v.parts.retain(|h, _| keep.contains(h));
+        v.entries.clear();
+        for (k, e) in used {
+            v.push(k, e);
+        }
+        (v.new_blobs, v.new_entries) = (Vec::new(), Vec::new());
+    }
     /// Writes what is new. If the files are many or large, gathers only what this run used into one
     pub fn save(&self) -> io::Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };

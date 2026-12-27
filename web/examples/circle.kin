@@ -1,0 +1,22 @@
+// A circle. Change a number, or any line, and the picture follows.
+value PLACE -> v2 { [0.0, 0.0] } // drag
+value SIZE -> f32 { 0.28 } // 0.05 to 0.6
+value COLOUR -> v3 { [1.0, 0.45, 0.2] } // colour
+
+// The page asks this for the colour of every point.
+// The middle is 0, 0, up is more y, and the picture is 1 high
+value pixel(x: f32, y: f32) -> v3 {
+    let (a, b) = (x - PLACE.x, y - PLACE.y);
+    let far = sqrt(a * a + b * b);
+    let glow = COLOUR * exp(-6.0 * max(far - SIZE, 0.0)) * 0.5;
+    if far < SIZE { COLOUR } else { [0.04, 0.05, 0.07] + glow }
+}
+
+// Things to try:
+//   - put `abs(x)` where `x` is
+//   - put `sin(far * 60.0) > 0.0` where `far < SIZE` is
+//   - take a letter out of `COLOUR` and read the message
+
+check the_middle_has_the_colour {
+    must pixel(PLACE.x, PLACE.y) == COLOUR;
+}

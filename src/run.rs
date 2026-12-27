@@ -10,6 +10,7 @@ use crate::{data, key, par, tir::Type};
 use serde_json::Value as J;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::channel;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -157,6 +158,19 @@ pub(crate) fn load_as(files: Vec<Source>, outside: &[(&str, Outside)], mode: Mod
 }
 
 impl Loaded {
+    /// Gives back the memory of a program before the next one is loaded: a page loads one after every key
+    /// # Safety
+    /// Nothing of this program may be running or be read afterwards, except what is in the store
+    #[cfg(target_family = "wasm")]
+    pub unsafe fn free(self) {
+        rt::arena_clear();
+        memo::free();
+        rt::free_world();
+        unsafe {
+            drop(Box::from_raw(std::ptr::from_ref(self.image).cast_mut()));
+            drop(Box::from_raw(std::ptr::from_ref(self.program).cast_mut()));
+        }
+    }
     /// Says in words why a run stopped
     pub fn told(&self, f: &Failure) -> String {
         let num = |t: &Type, p: *const u8| unsafe { data::to_json(t, rt::world(), p) }.to_string();
@@ -194,12 +208,41 @@ impl Loaded {
         }
     }
 
+    /// Runs one value. In a page there is one thread, and a run that stops never comes back here
+    #[cfg(target_family = "wasm")]
+    pub fn call<X: Send + 'static>(&self, k: usize, mut args: Vec<J>, f: impl FnOnce(*const u8) -> X + Send + 'static) -> Result<X, String> {
+        let _core = par::Core::enter();
+        let (w, func) = (rt::world(), &self.program.funcs[k]);
+        // an act that takes nothing
+        if args.is_empty() && func.params.first().is_some_and(|p| func.locals[p.0].name == syntax::UNSEEN) {
+            args.push(J::from(0));
+        }
+        if func.params.len() != args.len() {
+            return Err(format!("`{}` takes {} argument(s)", func.name, func.params.len()));
+        }
+        let mut at = Vec::new();
+        for (i, (t, j)) in w.params[k].iter().zip(&args).enumerate() {
+            let p = rt::alloc(rt::size(t, &w.shapes) as i64 + 8);
+            unsafe { data::from_json(t, w, j, p, &format!("argument {i}")) }?;
+            at.push(p.cast_const());
+        }
+        let out = rt::alloc(rt::size(&func.ret, &w.shapes) as i64 + 8);
+        memo::enter(k, out, &at);
+        let x = f(out);
+        rt::arena_clear();
+        Ok(x)
+    }
     /// Runs one value in a new thread. `f` reads the answer inside that thread
-    pub fn call<X: Send + 'static>(&self, k: usize, args: Vec<J>, f: impl FnOnce(*const u8) -> X + Send + 'static) -> Result<X, String> {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn call<X: Send + 'static>(&self, k: usize, mut args: Vec<J>, f: impl FnOnce(*const u8) -> X + Send + 'static) -> Result<X, String> {
         if self.program.funcs[k].body.is_none() {
             return Err("an outside value cannot be called directly".into());
         }
         let func = &self.program.funcs[k];
+        // an act that takes nothing
+        if args.is_empty() && func.params.first().is_some_and(|p| func.locals[p.0].name == syntax::UNSEEN) {
+            args.push(J::from(0));
+        }
         if func.params.len() != args.len() {
             return Err(format!("`{}` takes {} argument(s)", func.name, func.params.len()));
         }

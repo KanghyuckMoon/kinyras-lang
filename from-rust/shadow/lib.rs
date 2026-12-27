@@ -100,7 +100,14 @@ impl Kin for () { fn of(v: &V) -> Self {} fn out(&self) -> V { V::Unit } }
 impl Kin for String { fn of(v: &V) -> Self { let V::S(i) = v else { panic!("door") }; i.clone() } fn out(&self) -> V { V::S(self.clone()) } }
 impl Val for char { fn to(&self) -> V { V::S(self.to_string()) } }
 macro_rules! said { ($($t:ty)*) => { $( impl Val for $t { fn to(&self) -> V { V::S(self.to_string()) } } )* } }
-said!(std::num::ParseIntError std::num::ParseFloatError std::str::ParseBoolError);
+impl Val for std::path::Path { fn to(&self) -> V { V::S(self.to_string_lossy().into_owned()) } }
+impl Val for std::path::PathBuf { fn to(&self) -> V { self.as_path().to() } }
+impl Val for std::ffi::OsStr { fn to(&self) -> V { V::S(self.to_string_lossy().into_owned()) } }
+impl Val for std::ffi::OsString { fn to(&self) -> V { self.as_os_str().to() } }
+impl Val for std::time::Duration { fn to(&self) -> V { V::D(self.as_secs_f64().to_bits()) } }
+// a moment has no number outside its program
+impl Val for std::time::Instant { fn to(&self) -> V { V::D(0) } }
+said!(std::io::Error std::num::ParseIntError std::num::ParseFloatError std::str::ParseBoolError);
 // an error of `anyhow` and those of serde. come with the crates that the program uses
 impl Val for Box<dyn std::error::Error> { fn to(&self) -> V { V::S(self.to_string()) } }
 impl Val for Box<dyn std::error::Error + Send + Sync> { fn to(&self) -> V { V::S(self.to_string()) } }
